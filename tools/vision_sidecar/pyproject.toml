@@ -1,0 +1,24 @@
+[project]
+name = "gaudirun-vision-sidecar"
+version = "1.0.0"
+description = "Zero-HBM host-CPU AVX-512 multimodal image and video sidecar for GaudiRun"
+readme = "../../README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4,<3.0",
+    "numpy>=1.26,<3.0",
+    "pillow>=10.3,<14.0",
+    "av>=13.0,<20.0",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

@@ -1,0 +1,46 @@
+[Unit]
+Description=g2m Direct-SCAL Gaudi2 Inference Server
+After=network-online.target g2m-vision-sidecar.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=g2m
+Group=g2m
+WorkingDirectory=/opt/g2m
+Environment="HABANA_VISIBLE_MODULES=0,1,2,3,4,5,6,7"
+Environment="G2M_DEFAULT_TEMPERATURE=1.0"
+Environment="G2M_DEFAULT_TOP_P=1.0"
+Environment="G2M_DEFAULT_MAX_TOKENS=262144"
+Environment="G2M_PREFIX_CACHE_MB=32768"
+
+ExecStart=/opt/g2m/build/g2m_server \
+    --modules 0,1,2,3,4,5,6,7 \
+    --weights /dev/shm/g2m/dsv41_ep8 \
+    --ckpt /mnt/models/DeepSeek-V4.1-Flash \
+    --engram-meta /dev/shm/g2m/engram_meta.bin \
+    --mme-desc /opt/g2m/mme_descs \
+    --scal-cfg /opt/g2m/tools/scal-g2m.json \
+    --host 0.0.0.0 \
+    --port 8081 \
+    --model-name deepseek-v4.1-flash-g2m-8c \
+    --profile interactive \
+    --max-seq-len 1048576 \
+    --kv-paged 1 \
+    --max-slots 64 \
+    --default-max-tokens 262144 \
+    --vision-endpoint unix:///run/g2m/vision.sock \
+    --bias-vl /dev/shm/g2m/vision/bias_vl.bin \
+    --shutdown-timeout-sec 30
+
+# Orderly /dev/accel teardown: send SIGTERM strictly to master PID so workers run DirectRuntime/Synapse destructors
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

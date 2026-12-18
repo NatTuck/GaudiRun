@@ -1,0 +1,264 @@
+#include "g2m/tokenizer.hpp"
+
+#include "llama/unicode.h"
+#include "llama/json.h"
+#include "llama/jinja/lexer.h"
+#include "llama/jinja/parser.h"
+#include "llama/jinja/runtime.h"
+#include "llama/jinja/value.h"
+
+#include <algorithm>
+#include <climits>
+#include <fstream>
+#include <stdexcept>
+
+namespace g2m {
+
+namespace {
+std::string normalize_llama_regex(const std::string& pattern) {
+    const std::string ci = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])";
+    const std::string group = "(?i:'s|'t|'re|'ve|'m|'ll|'d)";
+    std::string out = pattern;
+    for (size_t at = out.find(group); at != std::string::npos; at = out.find(group, at + ci.size())) {
+        out.replace(at, group.size(), ci);
+    }
+    return out;
+}
+
+size_t utf8_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c >> 5) == 0x6) return 2;
+    if ((c >> 4) == 0xE) return 3;
+    if ((c >> 3) == 0x1E) return 4;
+    return 1;
+}
+}  // namespace
+
+Tokenizer::Tokenizer(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("tokenizer: cannot open " + path);
+    const auto j = nlohmann::json::parse(f);
+    const auto& model = j.at("model");
+    if (model.at("type") != "BPE") throw std::runtime_error("tokenizer: only BPE models are supported");
+
+    int32_t max_id = -1;
+    for (const auto& [tok, id] : model.at("vocab").items()) {
+        const auto tid = id.get<int32_t>();
+        vocab_[tok] = tid;
+        max_id = std::max(max_id, tid);
+    }
+    for (const auto& a : j.at("added_tokens")) {
+        max_id = std::max(max_id, a.at("id").get<int32_t>());
+    }
+    bytes_.assign(size_t(max_id) + 1, std::string());
+    special_.assign(size_t(max_id) + 1, false);
+    for (const auto& [tok, id] : vocab_) {
+        std::string raw;
+        bool ok = true;
+        for (size_t i = 0; i < tok.size();) {
+            const size_t n = utf8_len(static_cast<unsigned char>(tok[i]));
+            try {
+                raw.push_back(char(unicode_utf8_to_byte(tok.substr(i, n))));
+            } catch (const std::out_of_range&) {
+                ok = false;
+                break;
+            }
+            i += n;
+        }
+        bytes_[size_t(id)] = ok ? std::move(raw) : tok;
+    }
+    ignore_merges_ = model.value("ignore_merges", false);
+    int32_t rank = 0;
+    for (const auto& m : model.at("merges")) {
+        std::string key = m.is_array()
+                              ? (m[0].get<std::string>() + " " + m[1].get<std::string>())
+                              : m.get<std::string>();
+        ranks_.emplace(std::move(key), rank++);
+    }
+    for (const auto& a : j.at("added_tokens")) {
+        const auto id = a.at("id").get<int32_t>();
+        const auto content = a.at("content").get<std::string>();
+        bytes_[size_t(id)] = content;
+        special_[size_t(id)] = a.value("special", false);
+        added_.push_back({content, id});
+        if (content.find("begin") != std::string::npos && content.find("sentence") != std::string::npos) bos_id_ = id;
+        if (content.find("end") != std::string::npos && content.find("sentence") != std::string::npos) eos_id_ = id;
+    }
+    std::sort(added_.begin(), added_.end(), [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });
+    for (const auto& entry : added_) {
+        if (!entry.first.empty()) {
+            added_by_first_[static_cast<unsigned char>(entry.first[0])].push_back(entry);
+        }
+    }
+
+    // Collect ALL sequential Split pre-tokenizer regexes (DeepSeek-V4.1 has 3 sequential Split stages!)
+    const auto& pre = j.at("pre_tokenizer");
+    auto push_split = [&](const nlohmann::json& p) {
+        if (p.value("type", "") == "Split" && p.contains("pattern") && p.at("pattern").contains("Regex")) {
+            regexes_.push_back(normalize_llama_regex(p.at("pattern").at("Regex").get<std::string>()));
+        }
+    };
+    if (pre.value("type", "") == "Sequence") {
+        for (const auto& p : pre.at("pretokenizers")) push_split(p);
+    } else {
+        push_split(pre);
+    }
+    if (regexes_.empty()) throw std::runtime_error("tokenizer: no Split pre-tokenizer regex found");
+}
+
+int32_t Tokenizer::token_id(const std::string& text) const {
+    for (const auto& [content, id] : added_)
+        if (content == text) return id;
+    std::string spelled;
+    for (unsigned char c : text) spelled += unicode_byte_to_utf8(c);
+    const auto it = vocab_.find(spelled);
+    return it == vocab_.end() ? -1 : it->second;
+}
+
+void Tokenizer::bpe(const std::string& word, std::vector<int32_t>& out) const {
+    {
+        std::lock_guard lock(cache_mutex_);
+        if (auto it = cache_.find(word); it != cache_.end()) {
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            return;
+        }
+    }
+    if (ignore_merges_) {
+        if (const auto it = vocab_.find(word); it != vocab_.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
+    std::vector<std::string> sym;
+    for (size_t i = 0; i < word.size();) {
+        const size_t n = utf8_len(static_cast<unsigned char>(word[i]));
+        sym.push_back(word.substr(i, n));
+        i += n;
+    }
+    while (sym.size() > 1) {
+        int best = INT_MAX;
+        size_t at = 0;
+        for (size_t i = 0; i + 1 < sym.size(); ++i) {
+            const auto it = ranks_.find(sym[i] + " " + sym[i + 1]);
+            if (it != ranks_.end() && it->second < best) {
+                best = it->second;
+                at = i;
+            }
+        }
+        if (best == INT_MAX) break;
+        const std::string a = sym[at], b = sym[at + 1];
+        std::vector<std::string> next;
+        for (size_t i = 0; i < sym.size();) {
+            if (i + 1 < sym.size() && sym[i] == a && sym[i + 1] == b) {
+                next.push_back(a + b);
+                i += 2;
+            } else {
+                next.push_back(sym[i++]);
+            }
+        }
+        sym.swap(next);
+    }
+    std::vector<int32_t> ids;
+    for (const auto& s : sym) {
+        const auto it = vocab_.find(s);
+        if (it != vocab_.end()) {
+            ids.push_back(it->second);
+        } else {
+            for (size_t i = 0; i < s.size();) {
+                const size_t n = utf8_len(static_cast<unsigned char>(s[i]));
+                const auto b = vocab_.find(s.substr(i, n));
+                if (b == vocab_.end()) throw std::runtime_error("tokenizer: unknown symbol");
+                ids.push_back(b->second);
+                i += n;
+            }
+        }
+    }
+    out.insert(out.end(), ids.begin(), ids.end());
+    std::lock_guard lock(cache_mutex_);
+    if (cache_.size() > 200000) cache_.clear();
+    cache_.emplace(word, std::move(ids));
+}
+
+std::vector<int32_t> Tokenizer::encode(const std::string& text, bool parse_special) const {
+    std::vector<int32_t> out;
+    auto plain = [&](const std::string& piece) {
+        if (piece.empty()) return;
+        for (const auto& word : unicode_regex_split(piece, regexes_, true)) bpe(word, out);
+    };
+    if (!parse_special) {
+        plain(text);
+        return out;
+    }
+    size_t start = 0, i = 0;
+    while (i < text.size()) {
+        bool matched = false;
+        const auto& bucket = added_by_first_[static_cast<unsigned char>(text[i])];
+        if (!bucket.empty()) {
+            for (const auto& [content, id] : bucket) {
+                if (text.compare(i, content.size(), content) == 0) {
+                    plain(text.substr(start, i - start));
+                    out.push_back(id);
+                    i += content.size();
+                    start = i;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) ++i;
+    }
+    plain(text.substr(start));
+    return out;
+}
+
+std::string Tokenizer::decode(std::span<const int32_t> ids, bool skip_special) const {
+    std::string s;
+    for (auto id : ids) {
+        if (id < 0 || size_t(id) >= bytes_.size()) continue;
+        if (skip_special && special_[size_t(id)]) continue;
+        s += bytes_[size_t(id)];
+    }
+    return s;
+}
+
+std::string Detokenizer::push(int32_t id) {
+    if (!(skip_ && tok_.is_special(id)) && id >= 0 && size_t(id) < tok_.vocab_size())
+        pending_ += tok_.token_bytes(id);
+    size_t cut = pending_.size();
+    for (size_t back = 1; back <= 4 && back <= pending_.size(); ++back) {
+        const unsigned char c = static_cast<unsigned char>(pending_[pending_.size() - back]);
+        if ((c & 0xC0) == 0x80) continue;
+        if (utf8_len(c) > back) cut = pending_.size() - back;
+        break;
+    }
+    std::string out = pending_.substr(0, cut);
+    pending_.erase(0, cut);
+    return out;
+}
+
+std::string Detokenizer::flush() {
+    std::string out;
+    out.swap(pending_);
+    return out;
+}
+
+struct ChatTemplate::Impl {
+    jinja::program prog;
+};
+
+ChatTemplate::ChatTemplate(const std::string& source) : source_(source), impl_(std::make_unique<Impl>()) {
+    jinja::lexer lexer;
+    const auto tokens = lexer.tokenize(source_);
+    impl_->prog = jinja::parse_from_tokens(tokens);
+}
+ChatTemplate::~ChatTemplate() = default;
+
+std::string ChatTemplate::render(const nlohmann::ordered_json& vars) const {
+    jinja::context ctx(source_);
+    jinja::global_from_json(ctx, common_json::parse(vars.dump()), false);
+    jinja::runtime runtime(ctx);
+    const jinja::value result = runtime.execute(impl_->prog);
+    return jinja::runtime::gather_string_parts(result)->as_string().str();
+}
+
+}  // namespace g2m

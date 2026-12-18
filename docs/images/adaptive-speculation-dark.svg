@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="560" viewBox="0 0 1060 560" role="img" aria-label="GaudiRun Adaptive Speculation Physical Bucket Shrinking at 128 Streams">
+  <rect x="0.5" y="0.5" width="1059.0" height="559.0" rx="12.0" fill="#0D1117" stroke="#30363D"/>
+  <text x="28.0" y="36.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18.5" font-weight="700">GaudiRun Adaptive Speculation at 128 Streams: Throughput &amp; Latency</text>
+  <text x="28.0" y="57.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">8× Intel Gaudi2 HL-225 · High-Throughput (DP8×EP8) · Cold runs (prefix cache off) · Fixed K=6 vs. Adaptive (--smart-dyn-k auto)</text>
+  <rect x="28.0" y="74.0" width="13.0" height="13.0" rx="3.0" fill="#6E7681"/>
+  <text x="47.0" y="85.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Fixed Speculation (K=6)</text>
+  <rect x="226.0" y="74.0" width="13.0" height="13.0" rx="3.0" fill="#3FB950"/>
+  <text x="245.0" y="85.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Adaptive Auto (Throughput)</text>
+  <rect x="448.0" y="74.0" width="13.0" height="13.0" rx="3.0" fill="#58A6FF"/>
+  <text x="467.0" y="85.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Adaptive Auto (Median ITL P50)</text>
+  <text x="28.0" y="114.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Workload &amp; Adaptive Action</text>
+  <text x="208.0" y="114.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Steady Decode Throughput (tok/s, higher ↑)</text>
+  <text x="618.0" y="114.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Median Per-Token Latency ITL P50 (ms, lower ↓)</text>
+  <line x1="208.0" y1="124.0" x2="208.0" y2="484.0" stroke="#3D444D" stroke-width="1.0"/>
+  <text x="208.0" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">0</text>
+  <line x1="284.3" y1="124.0" x2="284.3" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="284.3" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">2,000</text>
+  <line x1="360.6" y1="124.0" x2="360.6" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="360.6" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">4,000</text>
+  <line x1="436.9" y1="124.0" x2="436.9" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="436.9" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">6,000</text>
+  <line x1="618.0" y1="124.0" x2="618.0" y2="484.0" stroke="#3D444D" stroke-width="1.0"/>
+  <text x="618.0" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">0 ms</text>
+  <line x1="690.6" y1="124.0" x2="690.6" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="690.6" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">40 ms</text>
+  <line x1="763.2" y1="124.0" x2="763.2" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="763.2" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">80 ms</text>
+  <line x1="835.8" y1="124.0" x2="835.8" y2="484.0" stroke="#21262D" stroke-width="1.0" stroke-dasharray="3 3"/>
+  <text x="835.8" y="500.0" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">120 ms</text>
+  <text x="28.0" y="148.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">Low Entropy (T=0.0)</text>
+  <text x="28.0" y="165.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Keeps full K=6 tree</text>
+  <rect x="208.0" y="134.0" width="224.1" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="439.1" y="146.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">5,873</text>
+  <rect x="208.0" y="155.0" width="234.0" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="449.0" y="167.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">6,133</text>
+  <rect x="494.0" y="155.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="522.0" y="167.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+4.4%</text>
+  <rect x="618.0" y="134.0" width="141.1" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="766.1" y="146.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">77.7 ms</text>
+  <rect x="618.0" y="155.0" width="140.0" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="765.0" y="167.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">77.1 ms</text>
+  <rect x="818.0" y="155.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="846.0" y="167.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-0.8%</text>
+  <line x1="28.0" y1="184.0" x2="1032.0" y2="184.0" stroke="#262C34" stroke-width="1.0"/>
+  <text x="28.0" y="208.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">Medium Entropy (T=0.0)</text>
+  <text x="28.0" y="225.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Physical shrink to K=3</text>
+  <rect x="208.0" y="194.0" width="165.9" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="380.9" y="206.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">4,348</text>
+  <rect x="208.0" y="215.0" width="196.0" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="411.0" y="227.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">5,136</text>
+  <rect x="456.0" y="215.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="484.0" y="227.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+18.1%</text>
+  <rect x="618.0" y="194.0" width="145.0" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="770.0" y="206.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">79.9 ms</text>
+  <rect x="618.0" y="215.0" width="98.0" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="723.0" y="227.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">54.0 ms</text>
+  <rect x="776.0" y="215.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="804.0" y="227.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-32.4%</text>
+  <line x1="28.0" y1="244.0" x2="1032.0" y2="244.0" stroke="#262C34" stroke-width="1.0"/>
+  <text x="28.0" y="268.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">High Entropy (T=0.0)</text>
+  <text x="28.0" y="285.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Physical shrink to K=3</text>
+  <rect x="208.0" y="254.0" width="111.0" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="326.0" y="266.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">2,908</text>
+  <rect x="208.0" y="275.0" width="160.7" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="375.7" y="287.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">4,213</text>
+  <rect x="420.7" y="275.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="448.7" y="287.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+44.9%</text>
+  <rect x="618.0" y="254.0" width="157.6" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="782.6" y="266.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">86.8 ms</text>
+  <rect x="618.0" y="275.0" width="99.8" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="724.8" y="287.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">55.0 ms</text>
+  <rect x="777.8" y="275.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="805.8" y="287.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-36.6%</text>
+  <line x1="28.0" y1="304.0" x2="1032.0" y2="304.0" stroke="#262C34" stroke-width="1.0"/>
+  <text x="28.0" y="328.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">High Entropy (T=0.7)</text>
+  <text x="28.0" y="345.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Physical shrink to K=3</text>
+  <rect x="208.0" y="314.0" width="106.3" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="321.3" y="326.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">2,785</text>
+  <rect x="208.0" y="335.0" width="151.4" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="366.4" y="347.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">3,969</text>
+  <rect x="411.4" y="335.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="439.4" y="347.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+42.5%</text>
+  <rect x="618.0" y="314.0" width="155.8" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="780.8" y="326.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">85.8 ms</text>
+  <rect x="618.0" y="335.0" width="101.7" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="726.7" y="347.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">56.0 ms</text>
+  <rect x="779.7" y="335.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="807.7" y="347.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-34.7%</text>
+  <line x1="28.0" y1="364.0" x2="1032.0" y2="364.0" stroke="#262C34" stroke-width="1.0"/>
+  <text x="28.0" y="388.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">High Entropy (T=1.2)</text>
+  <text x="28.0" y="405.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">K=1 Draft bypass (0 ms)</text>
+  <rect x="208.0" y="374.0" width="67.5" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="282.5" y="386.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">1,769</text>
+  <rect x="208.0" y="395.0" width="84.1" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="299.1" y="407.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">2,204</text>
+  <rect x="344.1" y="395.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="372.1" y="407.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+24.6%</text>
+  <rect x="618.0" y="374.0" width="211.3" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="836.3" y="386.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">116.4 ms</text>
+  <rect x="618.0" y="395.0" width="137.4" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="762.4" y="407.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">75.7 ms</text>
+  <rect x="815.4" y="395.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="843.4" y="407.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-35.0%</text>
+  <line x1="28.0" y1="424.0" x2="1032.0" y2="424.0" stroke="#262C34" stroke-width="1.0"/>
+  <text x="28.0" y="448.0" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="700">Mixed 50/50 (T=0.0)</text>
+  <text x="28.0" y="465.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Low + High · Shrink K=3</text>
+  <rect x="208.0" y="434.0" width="183.2" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="398.2" y="446.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">4,801</text>
+  <rect x="208.0" y="455.0" width="195.2" height="17.0" rx="4.0" fill="#3FB950"/>
+  <text x="410.2" y="467.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">5,117</text>
+  <rect x="455.2" y="455.5" width="56.0" height="16.0" rx="8.0" fill="#132E1C" stroke="#2EA043"/>
+  <text x="483.2" y="467.2" text-anchor="middle" fill="#56D364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">+6.6%</text>
+  <rect x="618.0" y="434.0" width="135.1" height="17.0" rx="4.0" fill="#6E7681"/>
+  <text x="760.1" y="446.5" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">74.4 ms</text>
+  <rect x="618.0" y="455.0" width="97.1" height="17.0" rx="4.0" fill="#58A6FF"/>
+  <text x="722.1" y="467.5" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">53.5 ms</text>
+  <rect x="775.1" y="455.5" width="56.0" height="16.0" rx="8.0" fill="#122D4C" stroke="#1F6FEB"/>
+  <text x="803.1" y="467.2" text-anchor="middle" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">-28.1%</text>
+  <rect x="28.0" y="514.0" width="1004.0" height="32.0" rx="7.0" fill="#161B22" stroke="#30363D"/>
+  <text x="40.0" y="534.0" fill="#9198A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2">Why it wins: dynamically rebinds verification onto smaller pre-compiled compute buckets (0 B extra HBM) instead of masking wasted work · 100% lossless.</text>
+</svg>

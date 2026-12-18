@@ -1,0 +1,182 @@
+cmake_minimum_required(VERSION 3.20)
+project(g2m LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
+find_package(SynapseAI REQUIRED)
+find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
+find_library(ZSTD_LIBRARY NAMES zstd REQUIRED)
+
+add_subdirectory(tpc)
+
+# Layer 1: 100% model-agnostic Direct-SCAL bare-metal runtime (QMAN/MME/TPC/HCCL/PDMA/Telemetry)
+add_library(g2m_runtime STATIC
+  src/runtime.cpp
+  src/graph.cpp
+  src/direct_mme.cpp
+  src/direct_mme_emit.cpp
+  src/direct_mme_submit.cpp
+  src/sync_audit.cpp
+  src/shm_coord.cpp
+  src/ep_comm.cpp
+  src/fast_ar.cpp
+  src/weights.cpp
+  src/flight_recorder.cpp
+  src/circuit_breaker.cpp
+  src/telemetry.cpp
+)
+target_include_directories(g2m_runtime PUBLIC include)
+target_include_directories(g2m_runtime SYSTEM PRIVATE
+  third_party
+  ${SynapseAI_INCLUDE_DIR}
+  /usr/include/drm
+  /opt/habanalabs/src/hl-thunk/include/uapi
+  /opt/habanalabs/src/hl-thunk/include/specs
+)
+target_link_libraries(g2m_runtime PUBLIC
+  SynapseAI::SynapseAI
+  ${SynapseAI_HCL_LIBRARY}
+  ${SynapseAI_SCAL_LIBRARY}
+  ${SynapseAI_HLTHUNK_LIBRARY}
+  Threads::Threads
+  ${CMAKE_DL_LIBS}
+  rt
+)
+target_compile_options(g2m_runtime PRIVATE -Wall -Wextra)
+target_compile_definitions(g2m_runtime PUBLIC
+  G2M_TPC_OBJ_DIR="${CMAKE_BINARY_DIR}/tpc"
+  G2M_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_dependencies(g2m_runtime g2m_tpc_objects)
+
+# Layer 2: 100% model-agnostic serving foundation (Paged KV, Host Offload, Radix+NVMe L2, Control Laws, ModelBackend)
+add_library(g2m_serving STATIC
+  src/kv_pages.cpp
+  src/kv_cache.cpp
+  src/host_kv_offload.cpp
+  src/kv_trace.cpp
+  src/prefix_radix_cache.cpp
+)
+target_include_directories(g2m_serving PUBLIC include)
+target_include_directories(g2m_serving SYSTEM PRIVATE third_party)
+target_link_libraries(g2m_serving PUBLIC g2m_runtime)
+target_compile_options(g2m_serving PRIVATE -Wall -Wextra)
+
+# Layer 2b: 100% model-agnostic text/tokenization/guided-FSM library
+file(GLOB G2M_JINJA_SOURCES third_party/llama/jinja/*.cpp)
+add_library(g2m_text STATIC
+  src/tokenizer.cpp
+  src/guided_decoding.cpp
+  third_party/llama/unicode.cpp
+  third_party/llama/unicode-data.cpp
+  third_party/llama/json.cpp
+  third_party/llama/common_unicode.cpp
+  ${G2M_JINJA_SOURCES}
+)
+target_include_directories(g2m_text PUBLIC include third_party PRIVATE third_party/llama)
+
+# Layer 3: DeepSeek-V4.1-Flash model-specific engine, DSpark/DFly2 plans, Engram, and ModelBackend adapter
+add_library(g2m_dsv41 STATIC
+  src/engram.cpp
+  src/dsv41_engine.cpp
+  src/dsv41_backend.cpp
+  src/dsv41_layer_emit.cpp
+  src/dsv41_prefill_plans.cpp
+  src/dsv41_prefill.cpp
+  src/dsv41_decode.cpp
+  src/dsv41_prefix.cpp
+  src/dsv41_dspark.cpp
+  src/dsv41_dspark_emit.cpp
+  src/dsv41_dspark_plans.cpp
+  src/dsv41_dspark_plans_c1.cpp
+  src/dsv41_dspark_plans_c1_wide.cpp
+  src/dsv41_dspark_c1.cpp
+  src/dsv41_dspark_batch.cpp
+  src/dsv41_dfly2.cpp
+)
+target_include_directories(g2m_dsv41 PUBLIC include)
+target_include_directories(g2m_dsv41 SYSTEM PRIVATE
+  third_party
+  ${SynapseAI_INCLUDE_DIR}
+  /usr/include/drm
+  /opt/habanalabs/src/hl-thunk/include/uapi
+  /opt/habanalabs/src/hl-thunk/include/specs
+)
+target_link_libraries(g2m_dsv41 PUBLIC g2m_serving g2m_runtime)
+target_compile_options(g2m_dsv41 PRIVATE -Wall -Wextra)
+
+# Umbrella target preserving single-target linking for full-stack model binaries
+add_library(g2m_core INTERFACE)
+target_link_libraries(g2m_core INTERFACE g2m_dsv41 g2m_serving g2m_runtime)
+
+# Runtime-only diagnostic & microbenchmark binaries (zero dependency on g2m_dsv41)
+add_executable(g2m_direct_tool apps/g2m_direct_tool.cpp)
+target_link_libraries(g2m_direct_tool PRIVATE g2m_runtime)
+
+add_executable(g2m_comm_bench apps/g2m_comm_bench.cpp)
+target_link_libraries(g2m_comm_bench PRIVATE g2m_runtime)
+
+# Full-stack DeepSeek-V4.1-Flash test harness & production OpenAI HTTP server
+add_executable(g2m_dsv41_test apps/g2m_dsv41_test.cpp)
+target_link_libraries(g2m_dsv41_test PRIVATE g2m_core g2m_text)
+
+add_library(g2m_httplib STATIC third_party/httplib/httplib.cpp)
+target_include_directories(g2m_httplib PUBLIC third_party)
+target_compile_definitions(g2m_httplib PUBLIC CPPHTTPLIB_ZLIB_SUPPORT CPPHTTPLIB_ZSTD_SUPPORT)
+target_link_libraries(g2m_httplib PUBLIC ZLIB::ZLIB ${ZSTD_LIBRARY} Threads::Threads)
+
+add_executable(g2m_server
+  apps/g2m_server.cpp
+  apps/g2m_server_cli.cpp
+  apps/g2m_server_routes.cpp
+  apps/g2m_server_sched.cpp
+  apps/g2m_server_rpc.cpp
+)
+target_include_directories(g2m_server PRIVATE apps third_party)
+target_link_libraries(g2m_server PRIVATE g2m_core g2m_text g2m_httplib)
+target_compile_options(g2m_server PRIVATE -Wall -Wextra)
+
+# L0 Unit & Architectural Isolation Tests
+add_executable(test_sram_layout tools/test_sram_layout.cpp)
+target_include_directories(test_sram_layout PRIVATE include)
+
+add_executable(test_sync_manager tools/test_sync_manager.cpp src/sync_audit.cpp)
+target_include_directories(test_sync_manager PRIVATE include)
+
+add_executable(test_safety_guards tools/test_safety_guards.cpp src/flight_recorder.cpp src/circuit_breaker.cpp src/kv_trace.cpp src/kv_pages.cpp src/prefix_radix_cache.cpp)
+target_include_directories(test_safety_guards PRIVATE include third_party)
+target_link_libraries(test_safety_guards PRIVATE g2m_httplib Threads::Threads rt)
+
+add_executable(test_prefix_nvme_l2 tools/test_prefix_nvme_l2.cpp src/prefix_radix_cache.cpp)
+target_include_directories(test_prefix_nvme_l2 PRIVATE include third_party)
+target_link_libraries(test_prefix_nvme_l2 PRIVATE Threads::Threads rt)
+
+add_executable(test_guided_decoding tools/test_guided_decoding.cpp)
+target_include_directories(test_guided_decoding PRIVATE include third_party)
+target_link_libraries(test_guided_decoding PRIVATE g2m_text Threads::Threads)
+
+# S2 Compile & Link Isolation Test: links ONLY g2m_serving + g2m_runtime + g2m_text (ZERO g2m_dsv41!)
+add_executable(test_runtime_serving_isolation tools/test_runtime_serving_isolation.cpp)
+target_include_directories(test_runtime_serving_isolation PRIVATE include third_party)
+target_link_libraries(test_runtime_serving_isolation PRIVATE g2m_serving g2m_runtime g2m_text)
+target_compile_options(test_runtime_serving_isolation PRIVATE -Wall -Wextra)
+
+add_executable(test_zc_pdma tools/test_zc_pdma.cpp)
+target_link_libraries(test_zc_pdma PRIVATE g2m_runtime)
+
+add_executable(test_kv_abi_v2_device tools/test_kv_abi_v2_device.cpp)
+target_link_libraries(test_kv_abi_v2_device PRIVATE g2m_runtime)
+
+add_executable(tpc_sim_check tools/tpc_sim_check.cpp)
+target_include_directories(tpc_sim_check PRIVATE include)
+target_link_libraries(tpc_sim_check PRIVATE ${CMAKE_DL_LIBS})
+target_compile_definitions(tpc_sim_check PRIVATE
+  G2M_TPC_OBJ_DIR="${CMAKE_BINARY_DIR}/tpc"
+)
+add_dependencies(tpc_sim_check g2m_tpc_objects)

@@ -1,0 +1,28 @@
+# Build directories and release packages
+build/
+build_*/
+dist/
+*.tar.gz
+*.sha256
+
+# Runtime model weights, packed shards, and captured MME descriptors
+mme_descs/
+models/
+*.g2w
+*.safetensors
+
+# Python virtual environments and caches
+.venv/
+tools/vision_sidecar/.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Logs, temporary files, and editor state
+*.log
+*.tmp
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

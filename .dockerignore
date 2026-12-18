@@ -1,0 +1,47 @@
+# Version control & editor state
+.git
+.gitignore
+.github
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Build artifacts, release bundles, and local scratch
+build/
+build_*/
+work_*/
+dist/
+*.tar.gz
+*.sha256
+*.log
+*.tmp
+
+# Internal tooling, monitoring, and research docs
+monitor/
+.codegraph/
+eat/
+docs/phase4*
+docs/phase5*
+docs/phase6*
+docs/phase7*
+docs/phase8*
+docs/phase9*
+docs/guadi_dev_*
+docs/inference_optimization_*
+docs/mflashkv_*
+docs/*.json
+docs/*.txt
+
+# Runtime data assets (mounted at runtime, never baked into container images)
+mme_descs/
+models/
+*.g2w
+*.safetensors
+*.bin
+
+# Python caches and local virtual environments
+tools/vision_sidecar/.venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo

@@ -1,0 +1,13 @@
+# GaudiRun Host-CPU Vision & Video Sidecar dependencies
+# Install:
+#   pip install -r tools/vision_sidecar/requirements.txt
+#
+# Uses CPU-only PyTorch wheels by default (avoids pulling ~2.5 GiB CUDA runtime
+# on Intel Gaudi2 hosts). For --backend remote-gpu on an NVIDIA host, install a
+# CUDA-enabled torch build first and then install numpy, pillow, and av.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch>=2.4,<3.0
+numpy>=1.26,<3.0
+pillow>=10.3,<14.0
+av>=13.0,<20.0

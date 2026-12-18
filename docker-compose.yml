@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# GaudiRun Docker Compose stack for 4x / 8x Intel Gaudi2 (HL-225).
+#
+# First-time host preparation (run once per Gaudi2 node):
+#   1) Capture SynapseAI 1.24.1 MME descriptors (~40 MiB, needs 1 idle Gaudi2 card):
+#        mkdir -p ./mme_descs
+#        docker compose build gaudirun
+#        docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
+#          -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
+#          gaudirun:latest capture /out 0
+#   2) Pack safetensors into .g2w shards under /dev/shm/g2m/dsv41_ep8 (or NVMe on 64 GiB hosts):
+#        python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
+#   3) Launch text-only serving:
+#        docker compose up -d
+#      Or launch with zero-HBM host-CPU image & video understanding:
+#        G2M_VISION_ENDPOINT=unix:///tmp/g2m_vision.sock docker compose --profile vision up -d
+
+services:
+  gaudirun:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
+        BUILD_VISION: "${BUILD_VISION:-0}"
+    image: gaudirun:latest
+    container_name: gaudirun
+    runtime: habana
+    network_mode: host
+    ipc: host
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    cap_add:
+      - SYS_NICE
+    environment:
+      HABANA_VISIBLE_MODULES: "${HABANA_VISIBLE_MODULES:-0,1,2,3,4,5,6,7}"
+      HABANA_VISIBLE_DEVICES: "${HABANA_VISIBLE_DEVICES:-all}"
+      G2M_API_KEY: "${G2M_API_KEY:-}"
+      G2M_PREFIX_CACHE_MB: "${G2M_PREFIX_CACHE_MB:-32768}"
+      G2M_PORT: "${G2M_PORT:-8080}"
+    volumes:
+      - "${HOST_MODELS_DIR:-./models}:/models:ro"
+      - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"
+      - "${HOST_MME_DESCS_DIR:-./mme_descs}:/opt/gaudirun/mme_descs:ro"
+      - "${HOST_PREFIX_CACHE_DIR:-/var/cache/g2m}:/var/cache/g2m"
+      - "/tmp:/tmp"
+    command:
+      - "--modules"
+      - "${HABANA_VISIBLE_MODULES:-0,1,2,3,4,5,6,7}"
+      - "--ckpt"
+      - "${G2M_CKPT_DIR:-/models/DeepSeek-V4.1-Flash}"
+      - "--weights"
+      - "${G2M_WEIGHTS_DIR:-/weights/dsv41_ep8}"
+      - "--engram-meta"
+      - "${G2M_ENGRAM_META:-/weights/engram_meta.bin}"
+      - "--mme-desc"
+      - "/opt/gaudirun/mme_descs"
+      - "--scal-cfg"
+      - "/opt/gaudirun/tools/scal-g2m.json"
+      - "--tpc-dir"
+      - "/opt/gaudirun/tpc"
+      - "--host"
+      - "${G2M_HOST:-0.0.0.0}"
+      - "--port"
+      - "${G2M_PORT:-8080}"
+      - "--model-name"
+      - "${G2M_MODEL_NAME:-DeepSeek-V4.1-Flash}"
+      - "--profile"
+      - "${G2M_PROFILE:-interactive}"
+      - "--max-seq-len"
+      - "${G2M_MAX_SEQ_LEN:-1048576}"
+      - "--max-slots"
+      - "${G2M_MAX_SLOTS:-64}"
+      - "--kv-paged"
+      - "${G2M_KV_PAGED:-1}"
+      - "--prefix-disk-dir"
+      - "${G2M_PREFIX_DISK_DIR:-/var/cache/g2m/prefix_cache}"
+      - "--vision-endpoint"
+      - "${G2M_VISION_ENDPOINT:-}"
+      - "--vision-fallback-endpoint"
+      - "${G2M_VISION_FALLBACK_ENDPOINT:-}"
+      - "--bias-vl"
+      - "${G2M_BIAS_VL:-}"
+      - "--shutdown-timeout-sec"
+      - "30"
+    restart: unless-stopped
+
+  vision-sidecar:
+    profiles:
+      - vision
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: vision-sidecar
+    image: gaudirun-vision:latest
+    container_name: gaudirun-vision
+    network_mode: host
+    ipc: host
+    stop_signal: SIGTERM
+    stop_grace_period: 20s
+    environment:
+      VISION_PORT: "${VISION_PORT:-8091}"
+    volumes:
+      - "/tmp:/tmp"
+      - "${HOST_VISION_DIR:-/dev/shm/g2m/vision}:/var/lib/g2m/vision:ro"
+    command:
+      - "--bundle"
+      - "/var/lib/g2m/vision/dsv41_vision.bin"
+      - "--unix-socket"
+      - "/tmp/g2m_vision.sock"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "${VISION_PORT:-8091}"
+      - "--cache-mb"
+      - "${VISION_CACHE_MB:-512}"
+      - "--core-groups"
+      - "${VISION_CORE_GROUPS:-32-39,40-47,48-55,56-63,96-103,104-111,112-119,120-127}"
+    restart: unless-stopped

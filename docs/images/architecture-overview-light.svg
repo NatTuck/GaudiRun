@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="540" viewBox="0 0 1060 540" role="img" aria-label="GaudiRun Architecture Overview: Bare-Metal Direct-SCAL Engine and Host-CPU Vision Sidecar">
+  <rect x="0.5" y="0.5" width="1059.0" height="539.0" rx="12.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="28.0" y="36.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18.5" font-weight="700">GaudiRun Architecture: Direct-SCAL Bare-Metal Engine &amp; CPU Vision Sidecar</text>
+  <text x="28.0" y="57.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Standalone C++20 inference on 4× / 8× Intel Gaudi2 · Zero PyTorch · Zero runtime graph compilation</text>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#57606A"/></marker></defs>
+  <rect x="28.0" y="76.0" width="452.0" height="108.0" rx="10.0" fill="#F6F8FA" stroke="#80CCFF" stroke-width="1.5"/>
+  <rect x="29.5" y="85.0" width="4.5" height="90.0" rx="2.2" fill="#0969DA"/>
+  <text x="48.0" y="102.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">OpenAI-Compatible HTTP / SSE Gateway</text>
+  <rect x="394.0" y="87.0" width="72.0" height="19.0" rx="9.5" fill="#DDF4FF"/>
+  <text x="430.0" y="100.2" text-anchor="middle" fill="#0550AE" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">C++20</text>
+  <text x="48.0" y="125.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• /v1/chat/completions (text, images, video), /health, /metrics</text>
+  <text x="48.0" y="145.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• Guided JSON / Schema / Tool Calling (100% valid, 0% overhead off)</text>
+  <text x="48.0" y="165.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• Streaming gzip &amp; zstd decompression · SSRF &amp; image-bomb guards</text>
+  <rect x="548.0" y="76.0" width="484.0" height="108.0" rx="10.0" fill="#F6F8FA" stroke="#F5B885" stroke-width="1.5"/>
+  <rect x="549.5" y="85.0" width="4.5" height="90.0" rx="2.2" fill="#C85A00"/>
+  <text x="568.0" y="102.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Host-CPU Vision &amp; Video Sidecar</text>
+  <rect x="920.0" y="87.0" width="98.0" height="19.0" rx="9.5" fill="#FFF3E0"/>
+  <text x="969.0" y="100.2" text-anchor="middle" fill="#9A3F00" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">0 B Gaudi HBM</text>
+  <text x="568.0" y="125.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• Dual-socket Xeon AVX-512 (8 pinned workers, isolated from HPU cores)</text>
+  <text x="568.0" y="145.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• In-memory PyAV video decoding (15s–5min MP4, 0 temp files)</text>
+  <text x="568.0" y="165.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">• Zero-copy /dev/shm handoff · &lt;1.3% decode impact · Auto GPU failover</text>
+  <line x1="482.0" y1="130.0" x2="545.0" y2="130.0" stroke="#57606A" stroke-width="1.8" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <text x="514.0" y="118.0" text-anchor="middle" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600">Unix sock</text>
+  <text x="514.0" y="146.0" text-anchor="middle" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600">/dev/shm</text>
+  <rect x="28.0" y="216.0" width="1004.0" height="114.0" rx="10.0" fill="#F6F8FA" stroke="#D8DEE4" stroke-width="1.2"/>
+  <text x="46.0" y="239.0" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">GAUDIRUN C++20 SERVING CONTROL PLANE</text>
+  <line x1="254.0" y1="185.0" x2="254.0" y2="213.0" stroke="#57606A" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="266.0" y="203.0" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Tokenized requests &amp; visual spans</text>
+  <rect x="44.0" y="250.0" width="312.0" height="68.0" rx="8.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <rect x="52.0" y="251.2" width="296.0" height="3.5" rx="1.8" fill="#0969DA"/>
+  <text x="56.0" y="272.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Continuous Batching &amp; Slicer</text>
+  <text x="56.0" y="290.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Interleaves 512-tok prefill slices w/ decode</text>
+  <text x="56.0" y="306.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">125K concurrent prefill ITL P99 &lt; 188 ms</text>
+  <rect x="374.0" y="250.0" width="312.0" height="68.0" rx="8.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <rect x="382.0" y="251.2" width="296.0" height="3.5" rx="1.8" fill="#1A7F37"/>
+  <text x="386.0" y="272.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Adaptive Speculation &amp; Lookup</text>
+  <text x="386.0" y="290.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Physical bucket shrinking (K=6 → K=3 → K=1)</text>
+  <text x="386.0" y="306.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Suffix-tree Prompt Lookup (up to 568 tok/s)</text>
+  <rect x="704.0" y="250.0" width="312.0" height="68.0" rx="8.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <rect x="712.0" y="251.2" width="296.0" height="3.5" rx="1.8" fill="#C85A00"/>
+  <text x="716.0" y="272.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">RAM + Persistent NVMe KV Cache</text>
+  <text x="716.0" y="290.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">RAM /dev/shm mmap: 1M TTFT 1.48 s (27.8×)</text>
+  <text x="716.0" y="306.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">NVMe CRC32 store: 23× faster cold restarts</text>
+  <line x1="348.0" y1="331.0" x2="348.0" y2="359.0" stroke="#57606A" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="360.0" y="349.0" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Static bucket selection &amp; zero-compile ring dispatch</text>
+  <rect x="28.0" y="362.0" width="650.0" height="154.0" rx="10.0" fill="#F6F8FA" stroke="#C4B5FD" stroke-width="1.5"/>
+  <rect x="29.5" y="371.0" width="4.5" height="136.0" rx="2.2" fill="#7C3AED"/>
+  <text x="48.0" y="388.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Direct-SCAL Bare-Metal Engine  ·  4× or 8× Intel Gaudi2 HL-225</text>
+  <rect x="532.0" y="373.0" width="132.0" height="19.0" rx="9.5" fill="#F3E8FF"/>
+  <text x="598.0" y="386.2" text-anchor="middle" fill="#5B21B6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">0 Runtime Compiles</text>
+  <text x="48.0" y="408.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3">Pre-built static command buffers + 182 custom VLIW TPC kernels submitted directly via QMAN/SCAL</text>
+  <rect x="48.0" y="420.0" width="196.0" height="52.0" rx="7.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="146.0" y="442.0" text-anchor="middle" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Dual MME + 24× TPC</text>
+  <text x="146.0" y="459.0" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">FP8/BF16 GEMM &amp; fused MoE</text>
+  <rect x="256.0" y="420.0" width="196.0" height="52.0" rx="7.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="354.0" y="442.0" text-anchor="middle" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">48 MiB On-Chip SRAM</text>
+  <text x="354.0" y="459.0" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Zero-overlap ping-pong buffers</text>
+  <rect x="464.0" y="420.0" width="198.0" height="52.0" rx="7.0" fill="#FFFFFF" stroke="#D0D7DE"/>
+  <text x="563.0" y="442.0" text-anchor="middle" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">24× 100GbE RoCEv2</text>
+  <text x="563.0" y="459.0" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Hardware-chained collectives</text>
+  <rect x="48.0" y="483.0" width="196.0" height="22.0" rx="11.0" fill="#F3E8FF"/>
+  <text x="146.0" y="497.8" text-anchor="middle" fill="#5B21B6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">8c Low-Latency (DP2×TP4)</text>
+  <rect x="256.0" y="483.0" width="196.0" height="22.0" rx="11.0" fill="#DDF4FF"/>
+  <text x="354.0" y="497.8" text-anchor="middle" fill="#0550AE" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">8c High-Throughput (DP8×EP8)</text>
+  <rect x="464.0" y="483.0" width="198.0" height="22.0" rx="11.0" fill="#FFF3E0"/>
+  <text x="563.0" y="497.8" text-anchor="middle" fill="#9A3F00" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">4c Compact 1M (TP4×EP4)</text>
+  <rect x="740.0" y="362.0" width="292.0" height="154.0" rx="10.0" fill="#F6F8FA" stroke="#82D898" stroke-width="1.5"/>
+  <rect x="741.5" y="371.0" width="4.5" height="136.0" rx="2.2" fill="#1A7F37"/>
+  <text x="758.0" y="388.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">Compressed KV &amp; Host Offload</text>
+  <rect x="758.0" y="398.0" width="148.0" height="19.0" rx="9.5" fill="#DAFBE1"/>
+  <text x="832.0" y="411.2" text-anchor="middle" fill="#116329" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Fits 1M × 64 on 4 Cards</text>
+  <text x="758.0" y="438.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3">• 288 B/row compressed V41-FP4 KV</text>
+  <text x="758.0" y="458.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3">• Sparse Indexer keys stay in HBM</text>
+  <text x="758.0" y="478.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3">• Cold KV pages stream via PDMA</text>
+  <text x="758.0" y="498.0" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="600">• 1.53 GiB free HBM (4× 96 GiB cards)</text>
+  <line x1="680.0" y1="439.0" x2="737.0" y2="439.0" stroke="#57606A" stroke-width="1.8" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <text x="709.0" y="427.0" text-anchor="middle" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600">PCIe Gen4</text>
+  <text x="709.0" y="455.0" text-anchor="middle" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600">PDMA</text>
+</svg>
