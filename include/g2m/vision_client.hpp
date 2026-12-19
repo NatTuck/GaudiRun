@@ -238,10 +238,10 @@ inline bool decode_http_chunked_body(const std::string& raw, std::string& out) {
 
 class VisionSidecarClient {
 public:
-    VisionSidecarClient(std::string primary_url, std::string fallback_url, int timeout_ms = 30000)
+    VisionSidecarClient(std::string primary_url, std::string fallback_url, int timeout_ms = 180000)
         : primary_(std::move(primary_url)),
           fallback_(std::move(fallback_url)),
-          timeout_ms_(timeout_ms >= 100 ? timeout_ms : 30000) {
+          timeout_ms_(timeout_ms >= 100 ? timeout_ms : 180000) {
         reclaim_dead_client_shm();
     }
 
@@ -795,7 +795,7 @@ private:
 
     std::string primary_;
     std::string fallback_;
-    int timeout_ms_ = 30000;
+    int timeout_ms_ = 180000;
     std::atomic<uint64_t> failovers_{0};
     std::atomic<uint64_t> requests_{0};
     std::mutex cli_shm_mu_;

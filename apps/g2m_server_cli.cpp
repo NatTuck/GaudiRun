@@ -188,6 +188,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --vision-endpoint URL          Vision sidecar endpoint (e.g. unix:///tmp/g2m_vision.sock)\n"
                 "  --vision-fallback-endpoint URL Automatic fallback vision sidecar endpoint\n"
                 "  --bias-vl FILE                 Optional 60 KiB VL routing bias (auto when vision enabled)\n"
+                "  --vision-timeout-ms N          Vision sidecar request timeout in ms (default: 180000)\n"
                 "  --shutdown-timeout-sec N       Graceful /dev/accel teardown timeout [1..120] (default: 30)\n"
                 "  -h, --help                     Show this help message and exit\n",
                 argv[0], kMaxSlotsPerRank, kDefaultSlotsPerRank);

@@ -342,7 +342,7 @@ struct ServerArgs {
     std::string vision_fallback_endpoint;  // --vision-fallback-endpoint unix:///tmp/g2m_vision.sock
     std::string bias_vl_path;              // --bias-vl /dev/shm/g2m/vision/bias_vl.bin (auto when vision enabled; empty -> +0 B HBM!)
     int ep8_dyn_replicas = -1;             // --ep8-dyn-replicas -1/0/4/8 (-1=auto on 8c Track B, 0 on 4c Track C / Track A)
-    int vision_timeout_ms = 30000;         // --vision-timeout-ms N
+    int vision_timeout_ms = 180000;        // --vision-timeout-ms N (3 min default for multi-image CPU/video batches)
     int max_decompress_mb = 64;            // --max-decompress-mb N (Zip-Bomb cap for gzip/zstd + HTTP payload)
     int chunk_active_slice_toks = 0;       // --chunk-active-slice-toks N (0 -> auto calibrated Gate 9 anti-stall slice)
     // Post-9 L2 + L3 CLI controls (ZERO net new G2M_* env vars!)

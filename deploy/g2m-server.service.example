@@ -30,6 +30,7 @@ ExecStart=/opt/g2m/build/g2m_server \
     --max-slots 64 \
     --default-max-tokens 262144 \
     --vision-endpoint unix:///run/g2m/vision.sock \
+    --vision-timeout-ms 180000 \
     --bias-vl /dev/shm/g2m/vision/bias_vl.bin \
     --shutdown-timeout-sec 30
 
