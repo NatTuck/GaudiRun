@@ -747,9 +747,49 @@ static std::vector<size_t> unicode_regex_split_stl(const std::basic_string<CharT
     std::basic_regex<CharT> expr(regex, regex_flags);
     std::vector<size_t> bpe_offsets; // store the offset of each word
     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
-    size_t start = 0;
-    for (auto offset : offsets) {
-        std::regex_iterator<BidirIt> it(text.begin() + start, text.begin() + start + offset, expr);
+
+    // Long slices can overflow the stack inside std::regex_iterator (deep backtracking recursion).
+    // Split long slices into bounded sub-slices and run the regex on each sub-slice in order.
+    constexpr size_t kMaxStlSliceCpts = 4096;
+
+    auto _cpt_at = [&] (const size_t p) -> uint32_t {
+        if (sizeof(CharT) == 1) {
+            return static_cast<uint32_t>(static_cast<unsigned char>(text[p]));
+        }
+        const uint32_t c = static_cast<uint32_t>(text[p]);
+        return c < 0x110000u ? c : 0xFFFDu;
+    };
+    auto _is_ws = [&] (const uint32_t c) -> bool {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
+            return true;
+        }
+        return c >= 128u && unicode_cpt_flags_from_cpt(c).is_whitespace;
+    };
+    auto _cls = [&] (const uint32_t c) -> int {
+        if (_is_ws(c)) {
+            return 0;
+        }
+        if (sizeof(CharT) == 1) {
+            // collapsed representation: 0xD0 fallback, 0xD1 number, 0xD2 letter, 0xD3 punct, 0xD4 mark, 0xD5 symbol
+            if (c == 0xD1) return 1;
+            if (c == 0xD2 || c == 0xD4) return 2;
+            if (c == 0xD3 || c == 0xD5) return 3;
+            if (c == 0xD0) return 4;
+        }
+        if (c >= '0' && c <= '9') return 1;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return 2;
+        if (c >= 128u) {
+            const auto f = unicode_cpt_flags_from_cpt(c);
+            if (f.is_number) return 1;
+            if (f.is_letter || f.is_accent_mark) return 2;
+            if (f.is_punctuation || f.is_symbol) return 3;
+            return 4;
+        }
+        return 3;
+    };
+
+    auto _run_stl = [&] (const size_t sub_start, const size_t sub_len) {
+        std::regex_iterator<BidirIt> it(text.begin() + sub_start, text.begin() + sub_start + sub_len, expr);
         std::regex_iterator<BidirIt> end;
 
         int64_t start_idx = 0;
@@ -763,8 +803,37 @@ static std::vector<size_t> unicode_regex_split_stl(const std::basic_string<CharT
             ++it;
         }
 
-        if (start_idx < (int64_t) offset) {
-            bpe_offsets.emplace_back(offset - start_idx);
+        if (start_idx < (int64_t) sub_len) {
+            bpe_offsets.emplace_back(sub_len - start_idx);
+        }
+    };
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        if (offset <= kMaxStlSliceCpts) {
+            _run_stl(start, offset);
+        } else {
+            size_t pos = start;
+            size_t remaining = offset;
+            while (remaining > 0) {
+                size_t len = remaining;
+                if (remaining > kMaxStlSliceCpts) {
+                    len = kMaxStlSliceCpts;
+                    // prefer to break in [kMaxStlSliceCpts / 2, kMaxStlSliceCpts] at a whitespace/newline
+                    // boundary or a character-class transition boundary
+                    for (size_t k = kMaxStlSliceCpts; k >= kMaxStlSliceCpts / 2; --k) {
+                        const uint32_t c_prev = _cpt_at(pos + k - 1);
+                        const uint32_t c_next = _cpt_at(pos + k);
+                        if (_is_ws(c_prev) || _is_ws(c_next) || _cls(c_prev) != _cls(c_next)) {
+                            len = k;
+                            break;
+                        }
+                    }
+                }
+                _run_stl(pos, len);
+                pos += len;
+                remaining -= len;
+            }
         }
         start += offset;
     }
@@ -1047,6 +1116,231 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// regex: \p{N}{1,3}
+// Isolated split: gaps and 1-3 digit matches are emitted separately (same as std::regex_iterator).
+static std::vector<size_t> unicode_regex_split_custom_digits_1_3(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t _prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) -> size_t {
+            assert(_prev_end <= end && end <= offset_end);
+            size_t len = end - _prev_end;
+            if (len > 0) {
+                bpe_offsets.push_back(len);
+            }
+            _prev_end = end;
+            return len;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            if (unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                if (pos > _prev_end) {
+                    _add_token(pos);
+                }
+                size_t n = 0;
+                while (pos < offset_end && n < 3 && unicode_cpt_flags_from_cpt(cpts[pos]).is_number) {
+                    pos++;
+                    n++;
+                }
+                _add_token(pos);
+            } else {
+                pos++;
+            }
+        }
+
+        if (_prev_end < offset_end) {
+            _add_token(offset_end);
+        }
+    }
+
+    return bpe_offsets;
+}
+
+// regex: [\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF]+
+// (CJK Unified Ideographs U+4E00-U+9FA5, Hiragana U+3040-U+309F, Katakana U+30A0-U+30FF)
+static std::vector<size_t> unicode_regex_split_custom_deepseek_cjk(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    auto is_ds_cjk = [] (uint32_t c) -> bool {
+        return (c >= 0x4E00u && c <= 0x9FA5u) || (c >= 0x3040u && c <= 0x309Fu) || (c >= 0x30A0u && c <= 0x30FFu);
+    };
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            const bool is_cjk = is_ds_cjk(cpts[pos]);
+            const size_t run_start = pos;
+            while (pos < offset_end && is_ds_cjk(cpts[pos]) == is_cjk) {
+                pos++;
+            }
+            bpe_offsets.push_back(pos - run_start);
+        }
+    }
+
+    return bpe_offsets;
+}
+
+// regex: DeepSeek-V4 pre-tokenizer word/punct/whitespace stage
+// [!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static std::vector<size_t> unicode_regex_split_custom_deepseek_v4(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    auto is_ascii_alpha = [] (uint32_t c) -> bool {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    auto is_ascii_punct_sym = [] (uint32_t c) -> bool {
+        return (c >= 0x21u && c <= 0x2Fu) || (c >= 0x3Au && c <= 0x40u) ||
+               (c >= 0x5Bu && c <= 0x60u) || (c >= 0x7Bu && c <= 0x7Eu);
+    };
+    auto is_ws = [] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return (c < 128u) ? (c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r')
+                          : bool(f.is_whitespace);
+    };
+    auto is_letter = [&] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return (c < 128u) ? is_ascii_alpha(c)
+                          : (!f.is_whitespace && f.category_flag() == unicode_cpt_flags::LETTER);
+    };
+    auto is_mark = [] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return (c >= 128u) && !f.is_whitespace && (f.category_flag() == unicode_cpt_flags::ACCENT_MARK);
+    };
+    auto is_lm = [&] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return is_letter(c, f) || is_mark(c, f);
+    };
+    auto is_ps = [&] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return (c < 128u) ? is_ascii_punct_sym(c)
+                          : (!f.is_whitespace && (f.category_flag() == unicode_cpt_flags::PUNCTUATION ||
+                                                  f.category_flag() == unicode_cpt_flags::SYMBOL));
+    };
+    auto is_opt_b2 = [&] (uint32_t c, unicode_cpt_flags f) -> bool {
+        return c != '\r' && c != '\n' && !is_letter(c, f) && !is_ps(c, f);
+    };
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
+            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
+        };
+
+        size_t _prev_end = offset_ini;
+        auto _emit_match = [&] (const size_t m_beg, const size_t m_end) {
+            assert(_prev_end <= m_beg && m_beg < m_end && m_end <= offset_end);
+            if (m_beg > _prev_end) {
+                bpe_offsets.push_back(m_beg - _prev_end);
+            }
+            bpe_offsets.push_back(m_end - m_beg);
+            _prev_end = m_end;
+        };
+
+        size_t pos = offset_ini;
+        while (pos < offset_end) {
+            const uint32_t cpt = cpts[pos];
+            const auto flags = _get_flags(pos);
+
+            // Branch 1: [!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+            if (is_ascii_punct_sym(cpt) && pos + 1 < offset_end && is_ascii_alpha(cpts[pos + 1])) {
+                size_t end = pos + 1;
+                while (end < offset_end && is_ascii_alpha(cpts[end])) end++;
+                _emit_match(pos, end);
+                pos = end;
+                continue;
+            }
+
+            // Branch 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+            if (is_lm(cpt, flags)) {
+                size_t end = pos + 1;
+                while (end < offset_end && is_lm(cpts[end], _get_flags(end))) end++;
+                _emit_match(pos, end);
+                pos = end;
+                continue;
+            }
+            if (is_opt_b2(cpt, flags) && pos + 1 < offset_end && is_lm(cpts[pos + 1], _get_flags(pos + 1))) {
+                size_t end = pos + 2;
+                while (end < offset_end && is_lm(cpts[end], _get_flags(end))) end++;
+                _emit_match(pos, end);
+                pos = end;
+                continue;
+            }
+
+            // Branch 3:  ?[\p{P}\p{S}]+[\r\n]*
+            if (is_ps(cpt, flags)) {
+                size_t end = pos + 1;
+                while (end < offset_end && is_ps(cpts[end], _get_flags(end))) end++;
+                while (end < offset_end && (cpts[end] == '\r' || cpts[end] == '\n')) end++;
+                _emit_match(pos, end);
+                pos = end;
+                continue;
+            }
+            if (cpt == ' ' && pos + 1 < offset_end && is_ps(cpts[pos + 1], _get_flags(pos + 1))) {
+                size_t end = pos + 2;
+                while (end < offset_end && is_ps(cpts[end], _get_flags(end))) end++;
+                while (end < offset_end && (cpts[end] == '\r' || cpts[end] == '\n')) end++;
+                _emit_match(pos, end);
+                pos = end;
+                continue;
+            }
+
+            // Branch 4: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_ws(cpt, flags)) {
+                size_t ws_end = pos;
+                size_t last_nl = offset_end;
+                while (ws_end < offset_end && is_ws(cpts[ws_end], _get_flags(ws_end))) {
+                    const uint32_t c = cpts[ws_end];
+                    if (c == '\r' || c == '\n') last_nl = ws_end;
+                    ws_end++;
+                }
+                if (last_nl < offset_end) {
+                    _emit_match(pos, last_nl + 1);
+                    pos = last_nl + 1;
+                } else if (ws_end == offset_end || ws_end - pos == 1) {
+                    _emit_match(pos, ws_end);
+                    pos = ws_end;
+                } else {
+                    _emit_match(pos, ws_end - 1);
+                    pos = ws_end - 1;
+                }
+                continue;
+            }
+
+            // No branch matched: coalesce into a gap (do not emit yet)
+            ++pos;
+        }
+
+        if (_prev_end < offset_end) {
+            bpe_offsets.push_back(offset_end - _prev_end);
+        }
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1076,6 +1370,14 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // Splits digits into groups of 3 from the right (e.g., 1234567 -> 1, 234, 567)
         // TODO: Revisit this regex, in case there are any subtle tokenization differences with the original regex.
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
+    } else if (regex_expr == "\\p{N}{1,3}") {
+        bpe_offsets = unicode_regex_split_custom_digits_1_3(text, offsets);
+    } else if (regex_expr == "\x5B\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF\x5D+") {
+        bpe_offsets = unicode_regex_split_custom_deepseek_cjk(text, offsets);
+    } else if (
+            regex_expr == "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+" ||
+            regex_expr == "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_deepseek_v4(text, offsets);
     }
 
     return bpe_offsets;

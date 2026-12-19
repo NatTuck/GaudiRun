@@ -1138,6 +1138,30 @@ inline constexpr PrefillIdxStrideChoice calc_prefill_idx_strides(
 }
 
 // ============================================================================
+// Phase 4A W2 follow-up: --max-prefill HBM clamp (pure, deterministic, 0 new env vars)
+// ============================================================================
+// Non-SP4 prefill chunk cap is bounded by kWinCap (256). DSV4.1 SP4 macro prefill auto-scales to
+// pf_macro_T=2048/rank independently (see Dsv41Engine ctor), so values > 256 only inflate
+// init_scratch_impl() T/TG buffers and squeeze R_dec / hbmL.
+struct Dsv41MaxPrefillNorm {
+    int effective = 256;
+    bool clamped_high = false;
+    bool clamped_low = false;
+};
+inline constexpr int kDsv41MinPrefillTokens = 2;
+inline constexpr int kDsv41MaxPrefillTokens = 256;  // kWinCap; SP4 macro_T auto-scales to 2048/rank independently
+
+inline constexpr Dsv41MaxPrefillNorm normalize_dsv41_max_prefill_tokens(int requested) noexcept {
+    if (requested < kDsv41MinPrefillTokens) {
+        return {kDsv41MinPrefillTokens, false, true};
+    }
+    if (requested > kDsv41MaxPrefillTokens) {
+        return {kDsv41MaxPrefillTokens, true, false};
+    }
+    return {requested, false, false};
+}
+
+// ============================================================================
 // Phase 5 Wave 1.2: AdaptiveHbmBudgetSolver (pure, deterministic, 0 new env vars)
 // ============================================================================
 struct AdaptiveHbmBudgetInput {

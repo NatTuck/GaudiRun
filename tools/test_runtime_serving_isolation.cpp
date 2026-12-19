@@ -9,9 +9,13 @@
 #include "g2m/phase4a_control_laws.hpp"
 #include "g2m/prefix_radix_cache.hpp"
 #include "g2m/telemetry.hpp"
+#include "g2m/tokenizer.hpp"
 #include "g2m/tool_call_format.hpp"
+#include "llama/unicode.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -347,6 +351,216 @@ void test_prometheus_and_serving_primitives() {
     EXPECT_TRUE(!tool_format::kCallsOpen.empty(), "tool_call_format header active");
 }
 
+// GPT-2 byte-level BPE spelling (exact inverse of llama.cpp unicode_utf8_to_byte used by Tokenizer).
+std::string byte_to_gpt2_utf8(uint8_t b) {
+    auto direct = [](int c) {
+        return (c >= 0x21 && c <= 0x7E) || (c >= 0xA1 && c <= 0xAC) || (c >= 0xAE && c <= 0xFF);
+    };
+    uint32_t cp = 0;
+    if (direct(int(b))) {
+        cp = uint32_t(b);
+    } else {
+        uint32_t n = 0;
+        for (int c = 0; c < int(b); ++c) {
+            if (!direct(c)) ++n;
+        }
+        cp = 256u + n;
+    }
+    std::string out;
+    if (cp < 0x80u) {
+        out.push_back(char(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(char(0xC0u | (cp >> 6)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(char(0xE0u | (cp >> 12)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(char(0xF0u | (cp >> 18)));
+        out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    }
+    return out;
+}
+
+std::string utf8_encode_cpt(uint32_t cp) {
+    std::string out;
+    if (cp < 0x80u) {
+        out.push_back(char(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(char(0xC0u | (cp >> 6)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(char(0xE0u | (cp >> 12)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(char(0xF0u | (cp >> 18)));
+        out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(char(0x80u | (cp & 0x3Fu)));
+    }
+    return out;
+}
+
+std::string repeat_str(const std::string& unit, size_t n) {
+    std::string out;
+    out.reserve(unit.size() * n);
+    for (size_t i = 0; i < n; ++i) out += unit;
+    return out;
+}
+
+// Synthetic BPE tokenizer.json carrying the 3 exact sequential Split pre-tokenizers.
+// `custom_regex_only` writes a single un-accelerated "[a-z]+" Split regex (hits unicode_regex_split_stl()).
+void write_synthetic_bpe_tokenizer(const std::string& path, bool custom_regex_only) {
+    nlohmann::ordered_json vocab = nlohmann::ordered_json::object();
+    int32_t next_id = 0;
+    for (int b = 0; b < 256; ++b) {
+        vocab[byte_to_gpt2_utf8(uint8_t(b))] = next_id++;
+    }
+    const std::string sa = byte_to_gpt2_utf8(uint8_t('a'));
+    // "aa" / "aaa" exist in vocab; no ["aa","aa"] merge so strict wave-order BPE must emit
+    // "aaaa" -> ["aa","aa"] (never the naive greedy ["aaa","a"]).
+    vocab[sa + sa] = next_id++;
+    vocab[sa + sa + sa] = next_id++;
+    // Boundary probe: spelled(0xA5) + spelled(0xE9) spans U+9FA5|U+9FA6 (E9 BE A5 | E9 BE A6),
+    // so the rank-2 merge fires ONLY if both codepoints share a pre-tokenizer word.
+    const std::string s_a5 = byte_to_gpt2_utf8(0xA5);
+    const std::string s_e9 = byte_to_gpt2_utf8(0xE9);
+    vocab[s_a5 + s_e9] = next_id++;
+
+    nlohmann::ordered_json merges = nlohmann::ordered_json::array();
+    merges.push_back(nlohmann::ordered_json::array({"a", "a"}));    // rank 0
+    merges.push_back(nlohmann::ordered_json::array({"aa", "a"}));   // rank 1
+    merges.push_back(nlohmann::ordered_json::array({s_a5, s_e9}));  // rank 2 (CJK boundary probe)
+
+    nlohmann::ordered_json j;
+    j["model"] = {
+        {"type", "BPE"},
+        {"vocab", vocab},
+        {"merges", merges},
+        {"ignore_merges", false},
+    };
+    j["added_tokens"] = nlohmann::ordered_json::array();
+
+    auto make_split = [](const std::string& regex) {
+        nlohmann::ordered_json p = nlohmann::ordered_json::object();
+        p["type"] = "Split";
+        p["pattern"] = nlohmann::ordered_json::object();
+        p["pattern"]["Regex"] = regex;
+        p["behavior"] = "Isolated";
+        return p;
+    };
+    const std::string kRegexNum = "\\p{N}{1,3}";
+    const std::string kRegexCjk =
+        "\x5B\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF\x5D+";
+    const std::string kRegexMain =
+        R"([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    if (custom_regex_only) {
+        j["pre_tokenizer"] = make_split("[a-z]+");
+    } else {
+        nlohmann::ordered_json seq = nlohmann::ordered_json::array();
+        seq.push_back(make_split(kRegexNum));
+        seq.push_back(make_split(kRegexCjk));
+        seq.push_back(make_split(kRegexMain));
+        j["pre_tokenizer"] = nlohmann::ordered_json::object();
+        j["pre_tokenizer"]["type"] = "Sequence";
+        j["pre_tokenizer"]["pretokenizers"] = seq;
+    }
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    EXPECT_TRUE(f != nullptr, "synthetic tokenizer file opened for write");
+    if (!f) return;
+    const std::string s = j.dump();
+    EXPECT_TRUE(std::fwrite(s.data(), 1, s.size(), f) == s.size(), "synthetic tokenizer JSON written");
+    std::fclose(f);
+}
+
+void test_tokenizer_linear_bpe_and_stl_fallback() {
+    const std::string tk = "/tmp/g2m_iso_bpe_tok_" + std::to_string(::getpid()) + ".json";
+    write_synthetic_bpe_tokenizer(tk, /*custom_regex_only=*/false);
+    {
+        Tokenizer tok(tk);
+
+        // (a) Strict wave-order BPE: rank-0 ("a","a") merges across the whole word first, so
+        //     "aaaa" -> ["aa","aa"] (2 tokens), NEVER the naive left-to-right greedy ["aaa","a"].
+        const auto ids_aaaa = tok.encode("aaaa", /*parse_special=*/false);
+        EXPECT_TRUE(ids_aaaa.size() == 2 && tok.token_bytes(ids_aaaa[0]) == "aa" &&
+                    tok.token_bytes(ids_aaaa[1]) == "aa",
+                    "strict wave-order BPE: \"aaaa\" -> [aa][aa]");
+        EXPECT_TRUE(tok.decode(ids_aaaa, /*skip_special=*/false) == "aaaa",
+                    "strict wave-order BPE round-trip \"aaaa\"");
+
+        // (b) CJK range boundary: U+9FA5 (in-range) vs U+9FA6 (out-of-range) split cleanly.
+        const std::string cjk_in = "\xE9\xBE\xA5";   // U+9FA5 (inside [U+4E00..U+9FA5])
+        const std::string cjk_out = "\xE9\xBE\xA6";  // U+9FA6 (outside)
+        const std::string kRegexCjk =
+            "\x5B\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF\x5D+";
+        const auto split_words = unicode_regex_split(cjk_in + cjk_out, {kRegexCjk}, /*byte_encode=*/false);
+        EXPECT_TRUE(split_words.size() == 2 && split_words[0] == cjk_in && split_words[1] == cjk_out,
+                    "unicode_regex_split splits U+9FA5|U+9FA6 CJK boundary");
+        const auto ids_in = tok.encode(cjk_in, /*parse_special=*/false);
+        const auto ids_out = tok.encode(cjk_out, /*parse_special=*/false);
+        const auto ids_pair = tok.encode(cjk_in + cjk_out, /*parse_special=*/false);
+        EXPECT_TRUE(tok.decode(ids_in, false) == cjk_in && tok.decode(ids_out, false) == cjk_out &&
+                    tok.decode(ids_pair, false) == cjk_in + cjk_out,
+                    "U+9FA5|U+9FA6 tokenizer round-trip");
+        EXPECT_TRUE(ids_in.size() == 3 && ids_out.size() == 3 &&
+                    ids_pair.size() == ids_in.size() + ids_out.size(),
+                    "U+9FA5|U+9FA6 boundary prevents cross-boundary BPE merge");
+
+        // (c) 32K/64K/128K contiguous runs: no crash under an 8 MiB stack, each < 1000 ms, exact round-trip.
+        struct StressCase { std::string name; std::string text; };
+        std::vector<StressCase> stress;
+        stress.push_back({"cjk_32k", repeat_str("\xE5\xAD\x97", 32768)});          // 字 x32768
+        stress.push_back({"cjk_64k", repeat_str("\xE5\xAD\x97", 65536)});
+        stress.push_back({"cjk_128k", repeat_str("\xE5\xAD\x97", 131072)});
+        stress.push_back({"cjk_phrase_8192x", repeat_str("测试文本内容示例", 8192)});
+        stress.push_back({"ascii_a_64k", std::string(65536, 'a')});
+        stress.push_back({"space_64k", std::string(65536, ' ')});
+        stress.push_back({"punct_64k", std::string(65536, '!')});
+        stress.push_back({"digit_64k", std::string(65536, '9')});
+        std::string cjk_cycle;
+        cjk_cycle.reserve(32768u * 3u);
+        for (int i = 0; i < 32768; ++i) {
+            cjk_cycle += utf8_encode_cpt(0x4E00u + uint32_t(i % (0x9FA5 - 0x4E00 + 1)));
+        }
+        stress.push_back({"cjk_cycle_32k", cjk_cycle});
+
+        for (const auto& c : stress) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto ids = tok.encode(c.text, /*parse_special=*/false);
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const std::string back = tok.decode(ids, /*skip_special=*/false);
+            EXPECT_TRUE(back == c.text, ("tokenizer stress round-trip " + c.name).c_str());
+            EXPECT_TRUE(ms < 1000.0, ("tokenizer stress latency < 1000 ms " + c.name).c_str());
+            std::printf("[PASS] tokenizer stress %-18s %7zu B -> %7zu tokens in %7.1f ms\n",
+                        c.name.c_str(), c.text.size(), ids.size(), ms);
+        }
+    }
+
+    // (d) Un-accelerated regex "[a-z]+" hits unicode_regex_split_stl() std::regex fallback.
+    const std::string tk_stl = "/tmp/g2m_iso_bpe_tok_stl_" + std::to_string(::getpid()) + ".json";
+    write_synthetic_bpe_tokenizer(tk_stl, /*custom_regex_only=*/true);
+    {
+        Tokenizer tok_stl(tk_stl);
+        const std::string a64k(65536, 'a');
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto ids = tok_stl.encode(a64k, /*parse_special=*/false);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(!ids.empty(), "STL fallback \"[a-z]+\" produces tokens for 'a'*65536");
+        EXPECT_TRUE(tok_stl.decode(ids, /*skip_special=*/false) == a64k,
+                    "STL fallback \"[a-z]+\" round-trip 'a'*65536");
+        std::printf("[PASS] tokenizer un-accelerated regex \"[a-z]+\" (stl fallback): 'a'*65536 -> %zu tokens in %.1f ms\n",
+                    ids.size(), ms);
+    }
+    std::remove(tk.c_str());
+    std::remove(tk_stl.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -354,6 +568,7 @@ int main() {
     test_rolling_itl_tracker();
     test_roce_health_monitor();
     test_prometheus_and_serving_primitives();
+    test_tokenizer_linear_bpe_and_stl_fallback();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "[FAIL] test_runtime_serving_isolation: %d failure(s)\n", g_failures);

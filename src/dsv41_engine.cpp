@@ -101,6 +101,18 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
                          EpCommunicator* tp_comm,
                          EpCommunicator* dp_comm)
     : cfg_(cfg), dev_(dev), syn_st_(syn_st), rt_(rt), comm_(comm), tp_comm_(tp_comm), dp_comm_(dp_comm) {
+    // Phase 4A W2 follow-up: clamp --max-prefill to [2..256] BEFORE any use of cfg_.max_prefill_tokens
+    // (pf_macro_T_ selection below and init_scratch_impl() T/TG sizing). SP4 macro prefill auto-scales to
+    // pf_macro_T=2048/rank independently, so values > 256 only waste scratch HBM and squeeze R_dec/hbmL.
+    {
+        const int req_max_pf = cfg_.max_prefill_tokens;
+        const Dsv41MaxPrefillNorm pf_norm = normalize_dsv41_max_prefill_tokens(req_max_pf);
+        cfg_.max_prefill_tokens = pf_norm.effective;
+        if (cfg_.rank == 0 && (pf_norm.clamped_high || pf_norm.clamped_low)) {
+            std::printf("[dsv41][WARN] --max-prefill=%d clamped -> %d (SP4 macro prefill auto-scales to pf_macro_T=2048/rank; values >256 only waste scratch HBM and squeeze R_dec/hbmL)\n",
+                        req_max_pf, pf_norm.effective);
+        }
+    }
     if (kNumExperts % cfg_.world_size != 0)
         throw std::invalid_argument("dsv41: 384 experts must be divisible by world_size");
     if (cfg_.max_slots < 1 || cfg_.max_slots > kVerifyBatchMax + 1)

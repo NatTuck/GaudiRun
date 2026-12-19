@@ -37,6 +37,11 @@ services:
       nofile:
         soft: 65536
         hard: 65536
+      # FINITE 32 MiB stack limit (NEVER -1/unlimited: glibc pthread_create falls back to 2 MiB
+      # on RLIM_INFINITY, which overflows the tokenizer's deep regex recursion).
+      stack:
+        soft: 33554432
+        hard: 33554432
     cap_add:
       - SYS_NICE
     environment:

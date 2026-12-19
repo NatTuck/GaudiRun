@@ -589,6 +589,90 @@ void test_phase4a_w2_three_region() {
     }
 }
 
+void test_dsv41_max_prefill_clamp_and_hbm_budget() {
+    using namespace g2m;
+    // 1. Pure clamp helper: [2..256] with exact clamp flags
+    struct NormCase { int req; int eff; bool hi; bool lo; };
+    const NormCase norm_cases[] = {
+        {-1,     2, false, true },
+        { 0,     2, false, true },
+        { 1,     2, false, true },
+        { 2,     2, false, false},
+        { 128, 128, false, false},
+        { 256, 256, false, false},
+        {2048, 256, true,  false},
+        {4096, 256, true,  false},
+        {8192, 256, true,  false},
+    };
+    for (const auto& c : norm_cases) {
+        const Dsv41MaxPrefillNorm n = normalize_dsv41_max_prefill_tokens(c.req);
+        check(n.effective == c.eff && n.clamped_high == c.hi && n.clamped_low == c.lo,
+              ("max-prefill clamp req=" + std::to_string(c.req) + " -> " + std::to_string(c.eff)).c_str());
+    }
+    check(kDsv41MinPrefillTokens == 2 && kDsv41MaxPrefillTokens == 256,
+          "max-prefill clamp bounds are [2..256] (kWinCap)");
+
+    // 2. 4c 1M Track C HBM budget: clamped scr_256 vs unclamped 4096/8192 scratch inflation
+    constexpr uint64_t MiB = 1ull << 20;
+    constexpr uint64_t kScr256 = 1734679040ull;
+    // Anchor free_bytes_pre_kv so scr_256 yields the live 4c 1M Track C decision
+    // (R_dec=32768, hbmL=4, pool_frames=3539):
+    //   non_pool(32768, h=4) = scr_256 + kv_fix(32768) + ep(4) = 46,840,510,976 B
+    //   pool_free_floor + pt_bytes = 1,644,302,336 B
+    //   avail = 3539 * 557056 + 262144 (remainder) = 1,971,683,328 B
+    constexpr uint64_t kFreePreKvAnchor =
+        46840510976ull + 1644302336ull + 3539ull * 557056ull + 262144ull;
+    auto make_in = [&](uint64_t scr) {
+        AdaptiveHbmBudgetInput in{};
+        in.total_bytes = 0ull;
+        in.free_bytes_pre_kv = kFreePreKvAnchor;
+        in.allocated_fixed_bytes = 0ull;
+        in.future_fixed_bytes = 0ull;
+        in.scratch_bytes_unpaged = scr;
+        in.scratch_bytes_paged = scr;
+        in.mxfp4_layer_bytes = 918ull * MiB;
+        in.fp8_layer_bytes = 1728ull * MiB;   // delta_1l = 810 MiB
+        in.world_size = 4;
+        in.max_seq_len = 1048576;
+        in.max_slots = 65;
+        in.use_hbm_fp8_moe = false;
+        in.use_sram_fp8_moe = true;
+        in.compact_cmp = true;
+        in.compact_idx = true;
+        in.index_mirror = true;
+        in.compact_win = false;
+        in.pf_stream_idx = true;
+        in.dfly2_enabled = false;
+        in.explicit_host_offload = 1;
+        in.explicit_kv_paged = 1;
+        in.explicit_host_kv_hbm_rows = 0;
+        in.explicit_hbm_fp8_layers = -1;
+        in.h_floor_rec = 4;
+        in.h_floor_hard = 3;
+        return in;
+    };
+
+    // (a) Clamped --max-prefill=256 (from 4096/8192) keeps R_dec=32768, hbmL=4, pool_frames=3539
+    {
+        const auto dec = solve_adaptive_hbm_budget(make_in(kScr256));
+        check(dec.host_offload && dec.kv_paged && dec.host_kv_hbm_rows == 32768 &&
+              dec.hbm_fp8_layers == 4 && dec.est_pool_frames == 3539,
+              "max-prefill clamp: scr_256 -> R_dec=32768, hbmL=4, pool_frames=3539");
+    }
+    // (b) Unclamped --max-prefill=4096 scratch (~2751 MiB, observed live) squeezes R_dec -> 16384
+    {
+        const auto dec = solve_adaptive_hbm_budget(make_in(kScr256 + (1097ull << 20)));
+        check(dec.host_kv_hbm_rows == 16384 && dec.hbm_fp8_layers == 4,
+              "max-prefill unclamped 4096 (~2751 MiB scratch) squeezes R_dec 32768 -> 16384");
+    }
+    // (c) Unclamped --max-prefill=8192 scratch (~4830 MiB) squeezes R_dec -> 4096 and hbmL -> 3
+    {
+        const auto dec = solve_adaptive_hbm_budget(make_in(kScr256 + (3176ull << 20)));
+        check(dec.host_kv_hbm_rows == 4096 && dec.hbm_fp8_layers == 3,
+              "max-prefill unclamped 8192 (~4830 MiB scratch) squeezes R_dec -> 4096 and hbmL -> 3");
+    }
+}
+
 void test_kv_pages_w3() {
     using namespace g2m;
     // 1. KvGeometry constants & 32-bit AGU ceiling
@@ -5157,6 +5241,7 @@ int main(int argc, char** argv) {
     test_kv_trace_and_moe_hist(dump_path);
     test_phase4a_control_laws();
     test_phase4a_w2_three_region();
+    test_dsv41_max_prefill_clamp_and_hbm_budget();
     test_kv_pages_w3();
     test_host_kv_storage_and_leases_w3();
     test_lazy_park_w4();

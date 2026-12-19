@@ -174,6 +174,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --api-key KEY                  Optional Bearer API key (or G2M_API_KEY env)\n"
                 "  --profile interactive|throughput  Serving topology profile (default: interactive)\n"
                 "  --max-seq-len N                Max context length, up to 1048576 (default: 32768)\n"
+                "  --max-prefill N                Non-SP4 prefill chunk cap [2..256] (default: 256; DSV4.1 SP4 auto-scales to 2048/rank)\n"
                 "  --max-slots N                  Max concurrent slots per rank [1..%d] (default: %d)\n"
                 "  --kv-paged 0|1                 Paged KV + host-RAM offload toggle (default: auto)\n"
                 "  --smart-dyn-k MODE             Adaptive speculation: auto|off|fixed1..fixed6 (default: auto)\n"
@@ -215,7 +216,20 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
         else if (a == "--model-name" && i + 1 < argc) args.served_name = argv[++i];
         else if (a == "--api-key" && i + 1 < argc) args.api_key = argv[++i];
         else if (a == "--max-seq-len" && i + 1 < argc) args.max_seq_len = std::atoi(argv[++i]);
-        else if (a == "--max-prefill" && i + 1 < argc) args.max_prefill = std::atoi(argv[++i]);
+        else if (a == "--max-prefill") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --max-prefill requires a positive integer\n");
+                exit_code = 2;
+                return false;
+            }
+            const int v = std::atoi(argv[++i]);
+            if (v < 1) {
+                std::fprintf(stderr, "FATAL: --max-prefill requires a positive integer\n");
+                exit_code = 2;
+                return false;
+            }
+            args.max_prefill = v;
+        }
         else if (a == "--max-slots") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "FATAL: --max-slots requires an integer in [1, %d]\n", kMaxSlotsPerRank);

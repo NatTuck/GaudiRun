@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <fstream>
+#include <queue>
 #include <stdexcept>
 
 namespace g2m {
@@ -135,28 +136,96 @@ void Tokenizer::bpe(const std::string& word, std::vector<int32_t>& out) const {
         sym.push_back(word.substr(i, n));
         i += n;
     }
-    while (sym.size() > 1) {
-        int best = INT_MAX;
-        size_t at = 0;
-        for (size_t i = 0; i + 1 < sym.size(); ++i) {
-            const auto it = ranks_.find(sym[i] + " " + sym[i + 1]);
-            if (it != ranks_.end() && it->second < best) {
-                best = it->second;
-                at = i;
+    if (sym.size() > 1) {
+        struct BpeNode {
+            std::string tok;
+            int prev = -1;
+            int next = -1;
+            uint32_t ver = 0;
+            bool alive = true;
+        };
+        struct BpePair {
+            int rank;
+            int left;
+            int right;
+            uint32_t l_ver;
+            uint32_t r_ver;
+            bool operator>(const BpePair& o) const {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+
+        const int n_sym = int(sym.size());
+        std::vector<BpeNode> nodes(static_cast<size_t>(n_sym));
+        for (int i = 0; i < n_sym; ++i) {
+            nodes[size_t(i)].tok = std::move(sym[size_t(i)]);
+            nodes[size_t(i)].prev = i - 1;
+            nodes[size_t(i)].next = (i + 1 < n_sym) ? (i + 1) : -1;
+        }
+        std::priority_queue<BpePair, std::vector<BpePair>, std::greater<BpePair>> pq;
+        std::string key_buf;
+        auto push_pair = [&](int l, int r) {
+            if (l < 0 || r < 0) return;
+            const auto& nl = nodes[size_t(l)];
+            const auto& nr = nodes[size_t(r)];
+            if (!nl.alive || !nr.alive || nl.next != r) return;
+            key_buf.clear();
+            key_buf.reserve(nl.tok.size() + 1 + nr.tok.size());
+            key_buf.append(nl.tok);
+            key_buf.push_back(' ');
+            key_buf.append(nr.tok);
+            const auto it = ranks_.find(key_buf);
+            if (it != ranks_.end()) {
+                pq.push(BpePair{it->second, l, r, nl.ver, nr.ver});
+            }
+        };
+        for (int i = 0; i + 1 < n_sym; ++i) {
+            push_pair(i, i + 1);
+        }
+
+        std::vector<BpePair> wave;
+        std::vector<std::pair<int, int>> touched;
+        while (!pq.empty()) {
+            const int best_rank = pq.top().rank;
+            wave.clear();
+            while (!pq.empty() && pq.top().rank == best_rank) {
+                wave.push_back(pq.top());
+                pq.pop();
+            }
+            touched.clear();
+            // Wave entries are already ordered by ascending `left` from the min-heap.
+            for (const auto& e : wave) {
+                auto& nl = nodes[size_t(e.left)];
+                auto& nr = nodes[size_t(e.right)];
+                if (!nl.alive || !nr.alive || nl.next != e.right ||
+                    nl.ver != e.l_ver || nr.ver != e.r_ver) {
+                    continue;
+                }
+                nl.tok.append(nr.tok);
+                ++nl.ver;
+                nr.alive = false;
+                const int nxt = nr.next;
+                nl.next = nxt;
+                if (nxt >= 0) nodes[size_t(nxt)].prev = e.left;
+                if (nl.prev >= 0) touched.emplace_back(nl.prev, e.left);
+                if (nxt >= 0) touched.emplace_back(e.left, nxt);
+            }
+            // Defer neighbor re-scoring until the entire best_rank wave finishes
+            // (matches original loop exact merge order, e.g., "aaaa" -> ["aa","aa"]).
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            for (const auto& [l, r] : touched) {
+                push_pair(l, r);
             }
         }
-        if (best == INT_MAX) break;
-        const std::string a = sym[at], b = sym[at + 1];
-        std::vector<std::string> next;
-        for (size_t i = 0; i < sym.size();) {
-            if (i + 1 < sym.size() && sym[i] == a && sym[i + 1] == b) {
-                next.push_back(a + b);
-                i += 2;
-            } else {
-                next.push_back(sym[i++]);
+
+        sym.clear();
+        for (int cur = 0; cur >= 0; cur = nodes[size_t(cur)].next) {
+            if (nodes[size_t(cur)].alive) {
+                sym.push_back(std::move(nodes[size_t(cur)].tok));
             }
         }
-        sym.swap(next);
     }
     std::vector<int32_t> ids;
     for (const auto& s : sym) {
@@ -174,9 +243,11 @@ void Tokenizer::bpe(const std::string& word, std::vector<int32_t>& out) const {
         }
     }
     out.insert(out.end(), ids.begin(), ids.end());
-    std::lock_guard lock(cache_mutex_);
-    if (cache_.size() > 200000) cache_.clear();
-    cache_.emplace(word, std::move(ids));
+    if (word.size() <= 256) {
+        std::lock_guard lock(cache_mutex_);
+        if (cache_.size() > 200000) cache_.clear();
+        cache_.emplace(word, std::move(ids));
+    }
 }
 
 std::vector<int32_t> Tokenizer::encode(const std::string& text, bool parse_special) const {
