@@ -2,8 +2,9 @@
 
 # GaudiRun
 
-Standalone C++20 inference engine for 4x and 8x Intel Gaudi2 (HL-225)
+Standalone C++20 inference engine for **DeepSeek-V4.1-Flash** on 4x and 8x Intel Gaudi2 (HL-225)
 
+[![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash-4F46E5.svg)](#benchmarks)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![Hardware](https://img.shields.io/badge/Intel_Gaudi2-4x_%2F_8x_HL--225-0071C5.svg)](#quick-start)
@@ -17,16 +18,19 @@ Standalone C++20 inference engine for 4x and 8x Intel Gaudi2 (HL-225)
   <a href="#host-cpu-image-and-video-understanding">Vision &amp; Video</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture-and-design-choices">Architecture</a> ·
-  <a href="#acknowledgements-and-license">Acknowledgements</a>
+  <a href="#acknowledgements-and-license">Acknowledgements</a> ·
+  <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">Demo Video</a>
 </p>
 
 </div>
 
 ---
 
-GaudiRun is a standalone, OpenAI-compatible C++20 inference engine built as a reusable multi-model foundation for 4 or 8 Intel Gaudi2 accelerators without PyTorch, vLLM, or runtime graph compilation. `DeepSeek-V4.1-Flash` is its first production backend, while the underlying runtime, KV paging, prefix caching, speculation, and serving layers are strictly model-agnostic so new MoE and dense architectures can plug in cleanly. It submits pre-built static command buffers straight to Gaudi2 hardware queues, fits a 1M-token context window even on 4 cards through compressed KV paging and host-RAM offload, and handles image and video understanding on the host CPU with zero accelerator HBM overhead. One server binary supports three operating modes, from low-latency single-user chat to 128-stream API serving.
+**GaudiRun** is a standalone, OpenAI-compatible C++20 inference engine built primarily for **DeepSeek-V4.1-Flash** (384-expert MoE, 40 layers, 1M context, native vision and video) on 4x and 8x Intel Gaudi2 (HL-225), with no PyTorch, vLLM, or runtime graph compilation. It submits pre-built static Direct-SCAL command buffers straight to Gaudi2 hardware queues, fits a full 1M-token context window even on 4 cards through compressed KV paging and host-RAM offload, and runs the DeepSeek-V4.1-Flash vision tower on the host CPU with zero accelerator HBM overhead. Underneath the flagship `DeepSeek-V4.1-Flash` backend, the runtime, KV paging, prefix caching, adaptive speculation, and serving layers remain strictly model-agnostic so additional MoE and dense architectures can plug in cleanly.
 
-| Operating Mode | Hardware Layout | Best Suited For | Verified Silicon Highlights (Cold, Prefix Cache Off) |
+Measured on **DeepSeek-V4.1-Flash** across three operating modes from one server binary:
+
+| Operating Mode | Hardware Layout | Best Suited For | Verified DeepSeek-V4.1-Flash Highlights (Cold, Prefix Cache Off) |
 |---|---|---|---|
 | 8-card low-latency | 8x HL-225 (`DP2xTP4`) | Interactive chat, coding agents, multimodal, 1M context | `236.8 tok/s` at C=1 4K (`15.7 ms/step`), `544-568 tok/s` with Prompt Lookup, `0` stalls under 125K prefill |
 | 8-card high-throughput | 8x HL-225 (`DP8xEP8`) | High-concurrency serving (`C=32` to `128`), fast prefill | `4,037-4,094 tok/s` at C=64 (4K/16K), up to `6,133 tok/s` at C=128, `35.8K tok/s` cold prefill (128K) |
@@ -37,6 +41,8 @@ All measurements below were collected on 4x or 8x Intel Gaudi2 HL-225 (`94.97 Gi
 ---
 
 ## Benchmarks
+
+> **Flagship Target**: `DeepSeek-V4.1-Flash` (384-expert MoE, 40 layers, 1M native context, multimodal vision and video) on 4x and 8x Intel Gaudi2 HL-225.
 
 ### Decode Scaling (Single Stream to 128 Streams, 4K to 1M)
 

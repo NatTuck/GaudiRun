@@ -2,12 +2,14 @@
 
 # GaudiRun
 
-面向 Intel Gaudi2（HL-225）的独立 C++20 大模型推理引擎
+面向 **DeepSeek-V4.1-Flash** 的 4 卡 / 8 卡 Intel Gaudi2（HL-225）独立 C++20 推理引擎
 
+[![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash-4F46E5.svg)](#实测性能)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
 [![Hardware](https://img.shields.io/badge/Intel_Gaudi2-HL--225_96GB-0071C5.svg)](docs/architecture.md)
-[![SynapseAI](https://img.shields.io/badge/SynapseAI-1.24.1-6A5ACD.svg)](CMakeLists.txt)
+[![Context](https://img.shields.io/badge/Context-1M_Tokens-2E8B57.svg)](#长文预填16k-到-1m与-nvme-持久化前缀缓存)
+[![Multimodal](https://img.shields.io/badge/Vision_%26_Video-0_B_HBM-FF6F00.svg)](#宿主机-cpu-图像与视频理解)
 
 [English](README.md) | **简体中文**
 
@@ -16,16 +18,17 @@
   <a href="#宿主机-cpu-图像与视频理解">图像与视频理解</a> ·
   <a href="#快速上手与工况预设">快速上手</a> ·
   <a href="#架构与路线选择">架构与路线</a> ·
-  <a href="#致谢与开源许可">致谢与许可</a>
+  <a href="#致谢与开源许可">致谢与许可</a> ·
+  <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">B 站实机演示</a>
 </p>
 
 </div>
 
 ---
 
-GaudiRun 是一个面向 4 卡和 8 卡 Intel Gaudi2（HL-225）打造的可复用多模型 C++20 推理底座，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。首个完整生产后端为 `DeepSeek-V4.1-Flash`，而底层运行时、分页 KV、前缀缓存、推测解码与服务网关均保持模型无关，并非写死在单一模型上的脚本。它支持最高 1M 上下文，在 4 卡 384 GiB 显存上也能跑通 1M 与 64 并发，并将图像和视频编码放在宿主机 CPU 上完成，把加速卡显存完整留给大语言模型。
+**GaudiRun** 是一个主攻 **`DeepSeek-V4.1-Flash`**（384 专家 MoE、40 层、原生 1M 上下文与视觉多模态）的 4 卡 / 8 卡 Intel Gaudi2（HL-225）独立 C++20 推理引擎，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。它直接向 Gaudi2 硬件队列提交预构建的静态命令流，通过压缩分页 KV 与主机内存卸载在 4 卡 384 GiB 显存上也能稳跑 1M 上下文与 64 并发，并把 `DeepSeek-V4.1-Flash` 的视觉和视频编码放到宿主机 CPU 上完成，把加速卡显存完整留给大语言模型。在旗舰 `DeepSeek-V4.1-Flash` 后端之下，底层运行时、分页 KV、前缀缓存、自适应推测与服务网关保持模型无关，方便后续接入更多 MoE 或稠密模型。
 
-针对不同的卡数和业务场景，GaudiRun 提供三种运行模式：
+针对不同卡数和业务场景，GaudiRun 为 **DeepSeek-V4.1-Flash** 提供三种运行模式：
 
 | 运行模式 | 适用场景 | 典型解码实测（无前缀缓存冷测） | 预填与长文能力 | 对应预设 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -38,6 +41,8 @@ GaudiRun 是一个面向 4 卡和 8 卡 Intel Gaudi2（HL-225）打造的可复�
 ---
 
 ## 实测性能
+
+> **主攻旗舰模型**：`DeepSeek-V4.1-Flash`（384 专家 MoE、40 层、原生 1M 上下文与多模态视觉塔），实测平台为 4 卡与 8 卡 Intel Gaudi2 HL-225。
 
 ### 解码速度：从单流到 128 并发（4K 到 1M）
 
