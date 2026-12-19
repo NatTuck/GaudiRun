@@ -363,6 +363,45 @@ const ojson* resolve_json_ref(const ojson& root, const std::string& ref) {
     return cur;
 }
 
+// Strip non-structural JSON Schema annotation/prose keys (description, title, examples, default, etc.)
+// before serializing GuidedRequestSpec over the RPC wire and hashing into GuidedGrammarCache.
+// Preserves user property names inside "properties" and definition names inside "$defs"/"definitions",
+// as well as literal JSON values inside "const"/"enum".
+ojson strip_non_structural_schema(const ojson& node, int depth = 0) {
+    if (!node.is_object() || depth > 64) return node;
+    ojson out = ojson::object();
+    for (auto it = node.begin(); it != node.end(); ++it) {
+        const std::string& k = it.key();
+        if (k == "description" || k == "title" || k == "examples" || k == "example" ||
+            k == "default" || k == "$comment" || k == "$schema" || k == "$id" ||
+            k == "format" || k == "readOnly" || k == "writeOnly" || k == "deprecated" ||
+            k == "contentEncoding" || k == "contentMediaType") {
+            continue;
+        }
+        const ojson& v = it.value();
+        if (k == "const" || k == "enum") {
+            out[k] = v;
+        } else if ((k == "properties" || k == "$defs" || k == "definitions") && v.is_object()) {
+            ojson m = ojson::object();
+            for (auto pit = v.begin(); pit != v.end(); ++pit) {
+                m[pit.key()] = strip_non_structural_schema(pit.value(), depth + 1);
+            }
+            out[k] = std::move(m);
+        } else if ((k == "anyOf" || k == "oneOf" || k == "allOf") && v.is_array()) {
+            ojson arr = ojson::array();
+            for (const auto& elem : v) {
+                arr.push_back(strip_non_structural_schema(elem, depth + 1));
+            }
+            out[k] = std::move(arr);
+        } else if ((k == "items" || k == "additionalProperties") && v.is_object()) {
+            out[k] = strip_non_structural_schema(v, depth + 1);
+        } else {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -497,7 +536,7 @@ bool GuidedRequestSpec::from_openai_request(const ojson* response_format,
                 return false;
             }
             out.mode = Mode::JsonSchema;
-            out.schema_json = js["schema"];
+            out.schema_json = strip_non_structural_schema(js["schema"]);
             return true;
         } else {
             err_msg = "unsupported response_format.type '" + rtype + "' (expected text, json_object, or json_schema)";
@@ -508,9 +547,31 @@ bool GuidedRequestSpec::from_openai_request(const ojson* response_format,
     if (has_tools) {
         ojson fns = tool_format::tools_from_openai_format(*tools);
         if (!fns.empty()) {
-            out.mode = Mode::DsmlTools;
-            out.tools_json = std::move(fns);
-            return true;
+            ojson compact_fns = ojson::array();
+            for (const auto& fn : fns) {
+                if (!fn.is_object()) continue;
+                const std::string tname = fn.value("name", std::string{});
+                if (tname.empty()) continue;
+                if (out.tool_choice_mode == "function" && !out.forced_tool_name.empty() &&
+                    tname != out.forced_tool_name) {
+                    continue;
+                }
+                ojson cf = ojson::object();
+                cf["name"] = tname;
+                if (fn.contains("parameters") && fn["parameters"].is_object()) {
+                    cf["parameters"] = strip_non_structural_schema(fn["parameters"]);
+                }
+                compact_fns.push_back(std::move(cf));
+            }
+            if (out.tool_choice_mode == "function" && !out.forced_tool_name.empty() && compact_fns.empty()) {
+                err_msg = "tool_choice function '" + out.forced_tool_name + "' not found in tools";
+                return false;
+            }
+            if (!compact_fns.empty()) {
+                out.mode = Mode::DsmlTools;
+                out.tools_json = std::move(compact_fns);
+                return true;
+            }
         }
     }
 

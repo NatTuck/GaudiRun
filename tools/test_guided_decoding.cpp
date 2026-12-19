@@ -455,7 +455,76 @@ void test_dsml_tool_calls_and_thinking() {
         REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ calls>")));
         REQUIRE(dec.can_accept_eos());
     }
-    std::printf("[PASS] test_dsml_tool_calls_and_thinking (function/required/auto, parallel=false, <think>, empty-enum/const)\n");
+
+    // 4. Large multi-MCP tool catalog (>120 KiB verbose prose) compacts dramatically while preserving
+    //    literal property names like "description"/"title" and pruning unselected tools on tool_choice="function"!
+    {
+        ojson big_tools = ojson::array();
+        const std::string long_doc(1400, 'x');
+        for (int i = 0; i < 80; ++i) {
+            const std::string tname = (i == 0) ? "get_weather" : ("mcp_tool_" + std::to_string(i));
+            big_tools.push_back({
+                {"type", "function"},
+                {"function", {
+                    {"name", tname},
+                    {"description", "Verbose MCP server tool documentation: " + long_doc},
+                    {"parameters", {
+                        {"$schema", "https://json-schema.org/draft/2020-12/schema"},
+                        {"type", "object"},
+                        {"title", "ParamsTitle"},
+                        {"description", long_doc},
+                        {"properties", {
+                            {"city", {{"type", "string"}, {"description", long_doc}, {"default", "Tokyo"}, {"examples", {"Paris"}}}},
+                            {"description", {{"type", "string"}, {"description", "A real user property literally named description!"}, {"title", "DescField"}}}
+                        }},
+                        {"required", {"city", "description"}},
+                        {"additionalProperties", false}
+                    }}
+                }}
+            });
+        }
+        const std::string raw_dump = big_tools.dump();
+        REQUIRE(raw_dump.size() > 200000);  // >200 KiB raw OpenAI tools payload
+
+        GuidedRequestSpec spec_auto;
+        std::string err;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &big_tools, "auto", "", true, false, spec_auto, err));
+        const std::string wire_auto = spec_auto.serialize();
+        REQUIRE(wire_auto.size() < 20000);  // >10x reduction (<20 KiB!)
+        REQUIRE(wire_auto.find(long_doc) == std::string::npos);
+
+        // Verify literal property name "description" was preserved & enforced in compiled DSML grammar!
+        CompiledGuidedGrammar gram_auto;
+        REQUIRE(CompiledGuidedGrammar::compile(spec_auto, vi, gram_auto, err));
+        GuidedDecoder dec(&vi, gram_auto);
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ calls>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ invoke name=\"")));
+        REQUIRE(dec.advance(find_tok(toks, "get_weather")));
+        REQUIRE(dec.advance(find_tok(toks, "\">\n")));
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+        REQUIRE(dec.advance(find_tok(toks, "city")));
+        REQUIRE(dec.advance(find_tok(toks, "\" string=\"true\">")));
+        REQUIRE(dec.advance(find_tok(toks, "Tokyo")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ parameter>\n")));
+        // Cannot close invoke yet because required property literally named "description" is missing!
+        REQUIRE(!dec.is_token_allowed(find_tok(toks, "</｜DSML｜ invoke>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "<｜DSML｜ parameter name=\"")));
+        REQUIRE(feed_string_as_bytes(dec, toks, "description"));
+        REQUIRE(dec.advance(find_tok(toks, "\" string=\"true\">")));
+        REQUIRE(dec.advance(find_tok(toks, "hello world")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ parameter>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ invoke>\n")));
+        REQUIRE(dec.advance(find_tok(toks, "</｜DSML｜ calls>")));
+        REQUIRE(dec.can_accept_eos());
+
+        // tool_choice="function" keeps ONLY the selected tool (80 tools -> 1 tool, <512 B wire spec!)
+        GuidedRequestSpec spec_fn;
+        REQUIRE(GuidedRequestSpec::from_openai_request(nullptr, &big_tools, "function", "get_weather", false, false, spec_fn, err));
+        const std::string wire_fn = spec_fn.serialize();
+        REQUIRE(wire_fn.size() < 512);
+        REQUIRE(spec_fn.tools_json.size() == 1);
+    }
+    std::printf("[PASS] test_dsml_tool_calls_and_thinking (function/required/auto, parallel=false, <think>, empty-enum/const, MCP-strip)\n");
 }
 
 void test_real_tokenizer_fuzz_and_microbench() {

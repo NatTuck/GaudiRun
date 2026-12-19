@@ -52,7 +52,7 @@ constexpr uint32_t kMaxPromptLpTokens = 270336;  // Prompt logprobs RPC buffer c
 constexpr uint32_t kMaxDpPfTokens = 131072;      // Parallel DP equal-length prompt prefill cap
 constexpr uint32_t kMaxRadixBlocks = kMaxRpcTokens / PrefixKvLayout::kBlockTokens;  // 4096 blocks @ 1M
 constexpr int kMaxRpcVlSpans = 64;  // Up to 64 images or 32+ video frames per prompt
-constexpr size_t kMaxGuidedSpecBytes = 65536;  // Post-9 L3-B: up to 64 KiB canonical JSON/Tool schema spec per request
+constexpr size_t kMaxGuidedSpecBytes = 524288;  // Post-9 L3-B: up to 512 KiB canonical JSON/Tool schema spec per request (+0 B HBM, host anon mmap only)
 
 struct RpcVlSpan {
     int32_t start_pos = 0;

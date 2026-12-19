@@ -1182,18 +1182,37 @@ void handle_gen(ServerRuntimeContext& ctx, const httplib::Request& req, httplib:
                 return;
             }
             if (gspec.active()) {
+                const bool soft_auto_tools = (gspec.mode == GuidedRequestSpec::Mode::DsmlTools &&
+                                              gspec.tool_choice_mode == "auto");
                 req_guided_wire = gspec.serialize();
                 if (req_guided_wire.size() > kMaxGuidedSpecBytes) {
-                    send_err(res, 400, "guided schema/tools specification exceeds 64 KiB server limit");
-                    return;
+                    if (soft_auto_tools) {
+                        std::fprintf(stderr,
+                                     "[guided] auto-tools wire spec (%zu B) exceeds %zu KiB cap; falling back to unguided DSML\n",
+                                     req_guided_wire.size(), kMaxGuidedSpecBytes / 1024u);
+                        req_guided_wire.clear();
+                    } else {
+                        send_err(res, 400, "guided schema/tools specification exceeds " +
+                                               std::to_string(kMaxGuidedSpecBytes / 1024u) + " KiB server limit");
+                        return;
+                    }
                 }
-                CompiledGuidedGrammar check_gram;
-                if (!guided_ctx.grammar_cache.get_or_compile(req_guided_wire, *guided_ctx.vocab, check_gram, gerr)) {
-                    send_err(res, 400, "invalid guided schema: " + gerr);
-                    return;
+                if (!req_guided_wire.empty()) {
+                    CompiledGuidedGrammar check_gram;
+                    if (!guided_ctx.grammar_cache.get_or_compile(req_guided_wire, *guided_ctx.vocab, check_gram, gerr)) {
+                        if (soft_auto_tools) {
+                            std::fprintf(stderr,
+                                         "[guided] auto-tools schema compile skipped (%s); falling back to unguided DSML\n",
+                                         gerr.c_str());
+                            req_guided_wire.clear();
+                        } else {
+                            send_err(res, 400, "invalid guided schema: " + gerr);
+                            return;
+                        }
+                    } else {
+                        req_guided_need_tok0 = !soft_auto_tools;
+                    }
                 }
-                req_guided_need_tok0 = (gspec.mode != GuidedRequestSpec::Mode::DsmlTools ||
-                                        gspec.tool_choice_mode != "auto");
             }
         }
 
