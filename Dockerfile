@@ -56,6 +56,12 @@ COPY tools/scal-g2m.json \
      tools/pack_dsv41_g2w.py \
      tools/extract_dsv41_vision.py \
      ./tools/
+COPY tools/test_*.cpp \
+     tools/tpc_sim_check.cpp \
+     tools/kv_abi_v2_suites.hpp \
+     tools/check_direct_kernels.sh \
+     tools/tpc_vlm_spill_baseline.txt \
+     ./tools/
 COPY tools/vision_sidecar/ ./tools/vision_sidecar/
 
 RUN cmake -S /src -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
