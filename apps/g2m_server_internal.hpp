@@ -121,6 +121,7 @@ enum RpcCmd : uint32_t {
     CMD_SLOT_RELEASE = 13,
     CMD_MOVE_SLOT = 14,
     CMD_KV_RESERVE = 15,
+    CMD_SLOT_PREPARE = 16,
 };
 
 struct alignas(64) ServerRpcBoard {
@@ -241,6 +242,7 @@ struct alignas(64) ServerRpcBoard {
     uint8_t dp_has_pre_draft[kMaxRanks][kMaxSlotsPerRank]{};
     uint8_t dp_has_pre_tree[kMaxRanks][kMaxSlotsPerRank]{};  // Post-9 L3-A: per-slot Prompt Lookup SpecTreeTopology
     uint8_t dp_guided_active[kMaxRanks][kMaxSlotsPerRank]{};  // Post-9 L3-B: per-slot guided active flag
+    uint8_t dp_guided_need_tok0[kMaxRanks][kMaxSlotsPerRank]{};  // Plan 2A: per-slot Token-0 guided check flag
     uint8_t dp_guided_need_gather[kMaxRanks]{};               // Post-9 L3-B: TP4 symmetric gather trigger on greedy violation
     uint8_t dp_pf_reset[kMaxRanks][kMaxSlotsPerRank]{};
     uint8_t dp_pf_final[kMaxRanks][kMaxSlotsPerRank]{};

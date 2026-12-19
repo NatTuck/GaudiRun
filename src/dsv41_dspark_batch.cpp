@@ -4002,6 +4002,9 @@ void Dsv41Engine::dspark_commit_batch(const int32_t* start_positions, const int3
         }
         const int kv_b = slot_base + b;
         if (committed[b] > 0) {
+            if (host_kv_.enabled()) {
+                host_kv_.truncate_slot_valid_len(kv_b, npos[b]);
+            }
             if (kv_b < int(comp_hist_.size()) && int(comp_hist_[size_t(kv_b)].size()) > npos[b]) {
                 comp_hist_[size_t(kv_b)].resize(size_t(npos[b]));
             }
@@ -4059,6 +4062,9 @@ void Dsv41Engine::dspark_commit_batch_gen_tree(const int32_t* start_positions,
         if (!trees || !trees[b].is_gen_tree) {
             comm_rb[b] = comm;
             for (int k = 0; k < comm && k < k_ver; ++k) cpos[b * k_ver + k] = sp + k;
+            if (host_kv_.enabled()) {
+                host_kv_.truncate_slot_valid_len(b, npos[b]);
+            }
             if (b < int(comp_hist_.size()) && int(comp_hist_[size_t(b)].size()) > npos[b]) {
                 comp_hist_[size_t(b)].resize(size_t(npos[b]));
             }
@@ -4072,6 +4078,9 @@ void Dsv41Engine::dspark_commit_batch_gen_tree(const int32_t* start_positions,
         const int comm_clamped = std::clamp(comm, 1, std::min(tr.n_nodes, k_ver));
         int32_t comm_toks[6] = {};
         for (int k = 0; k < comm_clamped; ++k) comm_toks[k] = tr.tok[paths[b][k]];
+        if (host_kv_.enabled()) {
+            host_kv_.truncate_slot_valid_len(b, npos[b]);
+        }
         if (b < int(comp_hist_.size())) {
             engram_->push_tokens(comp_hist_[size_t(b)], sp, comm_toks, comm_clamped);
             if (int(comp_hist_[size_t(b)].size()) > npos[b]) {

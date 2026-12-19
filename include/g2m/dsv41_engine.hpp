@@ -272,6 +272,7 @@ public:
     void set_slot_kv_seq_len(int slot, int seq_len) noexcept {
         if (slot >= 0 && slot < int(slot_kv_seq_len_.size())) slot_kv_seq_len_[size_t(slot)] = std::max(0, seq_len);
     }
+    void truncate_slot_for_resume(int slot, int start_off);
 
     void snapshot_kv_radix(int slot, int prefix_len, bool full_40l,
                            int first_block, int num_blocks, uint8_t* const* block_ptrs,
@@ -281,7 +282,8 @@ public:
                           int num_blocks, const uint8_t* const* block_ptrs,
                           const uint8_t* ckpt_src, size_t ckpt_bytes,
                           const int32_t* prefix_tokens,
-                          bool zero_copy_views = false);
+                          bool zero_copy_views = false,
+                          bool allow_sharded_ag = true);
     void arm_interior_swa_capture(const std::vector<int>& positions);
     std::vector<InteriorSwaCapture> take_interior_swa_captures();
 

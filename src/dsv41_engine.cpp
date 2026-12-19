@@ -3420,6 +3420,28 @@ void Dsv41Engine::reset_slot(int slot) {
     }
 }
 
+void Dsv41Engine::truncate_slot_for_resume(int slot, int start_off) {
+    drain_c1_commit();
+    drain_pf_lookahead();
+    if (slot < 0 || slot >= int(comp_hist_.size())) return;
+    const int clamped = std::max(0, start_off);
+    if (slot == 0) c1_deferred_ingest_pending_ = false;
+    if (c6_journal_.active && c6_journal_.slot == slot) {
+        c6_journal_.active = false;
+        ++c6_journal_.rounds_rolled_back;
+    }
+    if (kv_.index_mirror && idx_mirror_slot_ == slot) {
+        idx_mirror_slot_ = -1;
+    }
+    if (host_kv_.enabled()) {
+        host_kv_.truncate_slot_valid_len(slot, clamped);
+    }
+    if (int(comp_hist_[size_t(slot)].size()) > clamped) {
+        comp_hist_[size_t(slot)].resize(size_t(clamped));
+    }
+    set_slot_kv_seq_len(slot, clamped);
+}
+
 bool Dsv41Engine::kv_reserve(int slot, int total_tokens) {
     if (!kv_.paged_idx) return true;
     return kv_.idx_pool.reserve(slot, total_tokens);

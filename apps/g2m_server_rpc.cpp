@@ -1332,24 +1332,37 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                                       rpc->pfx_full_40l != 0, pfx_store.snapshots[rpc->pfx_cache_id]);
         }
     } else if (cmd == CMD_PREFIX_LOAD) {
-        MmappedVlSpans vl_mm;
-        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false));
-        if (rpc->pfx_use_radix) {
-            const uint8_t* bptrs[kMaxRadixBlocks];
-            for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
-                bptrs[k] = pfx_pool.block_ptr_const(uint32_t(rpc->pfx_block_slots[k]));
+        const bool match_r = single_dp || (rpc->pfx_owner_rank < 0) || (dp_r == rpc->pfx_owner_rank);
+        if (match_r) {
+            MmappedVlSpans vl_mm;
+            ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false));
+            if (rpc->pfx_use_radix) {
+                const uint8_t* bptrs[kMaxRadixBlocks];
+                for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
+                    bptrs[k] = pfx_pool.block_ptr_const(uint32_t(rpc->pfx_block_slots[k]));
+                }
+                const uint8_t* cptr = pfx_pool.ckpt_ptr_const(uint32_t(rpc->pfx_ckpt_slot));
+                engine.restore_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
+                                        rpc->pfx_num_blocks, bptrs, cptr, size_t(rpc->pfx_ckpt_bytes),
+                                        rpc->pf_tokens, /*zero_copy_views=*/(rpc->pfx_shm_share != 0),
+                                        /*allow_sharded_ag=*/(single_dp || rpc->pfx_owner_rank < 0));
+            } else {
+                auto it = pfx_store.snapshots.find(rpc->pfx_cache_id);
+                if (it == pfx_store.snapshots.end())
+                    throw std::runtime_error("g2m_server: missing prefix cache snapshot on worker rank");
+                std::vector<int32_t> prefix_ids(rpc->pf_tokens, rpc->pf_tokens + it->second.prefix_len);
+                engine.reset_slot(rpc->pfx_slot);
+                engine.restore_kv_prefix(rpc->pfx_slot, it->second, prefix_ids);
             }
-            const uint8_t* cptr = pfx_pool.ckpt_ptr_const(uint32_t(rpc->pfx_ckpt_slot));
-            engine.restore_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                    rpc->pfx_num_blocks, bptrs, cptr, size_t(rpc->pfx_ckpt_bytes),
-                                    rpc->pf_tokens, /*zero_copy_views=*/(rpc->pfx_shm_share != 0));
-        } else {
-            auto it = pfx_store.snapshots.find(rpc->pfx_cache_id);
-            if (it == pfx_store.snapshots.end())
-                throw std::runtime_error("g2m_server: missing prefix cache snapshot on worker rank");
-            std::vector<int32_t> prefix_ids(rpc->pf_tokens, rpc->pf_tokens + it->second.prefix_len);
-            engine.reset_slot(rpc->pfx_slot);
-            engine.restore_kv_prefix(rpc->pfx_slot, it->second, prefix_ids);
+            if (is_dp_leader && rpc->pfx_slot >= 0 && rpc->pfx_slot < slots_per_rank && rpc->pf_guided_bind != 0) {
+                const int s = rpc->pfx_slot;
+                if (rpc->pf_n_tokens > 0) {
+                    slot_hist[s].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
+                } else {
+                    slot_hist[s].clear();
+                }
+                bind_guided_slot(s, rpc->pf_guided_spec, rpc->pf_guided_len);
+            }
         }
     } else if (cmd == CMD_PREFIX_EVICT) {
         if (rpc->pfx_use_radix) {
@@ -1377,6 +1390,28 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             if (s >= 0 && s < slots_per_rank) {
                 slot_hist[s].clear();
                 if (guided_ctx && is_dp_leader) guided_ctx->clear_slot(s);
+            }
+        }
+    } else if (cmd == CMD_SLOT_PREPARE) {
+        const bool match_r = single_dp || (rpc->pf_target_rank < 0) || (dp_r == rpc->pf_target_rank);
+        if (match_r) {
+            const int s = rpc->pf_target_slot;
+            if (s >= 0 && s < slots_per_rank) {
+                if (rpc->pf_reset_slot) {
+                    engine.reset_slot(s);
+                } else if (rpc->pf_start_off >= 0) {
+                    engine.truncate_slot_for_resume(s, rpc->pf_start_off);
+                }
+                if (is_dp_leader) {
+                    if (rpc->pf_n_tokens > 0) {
+                        slot_hist[s].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
+                    } else if (rpc->pf_reset_slot) {
+                        slot_hist[s].clear();
+                    }
+                    if (rpc->pf_guided_bind != 0) {
+                        bind_guided_slot(s, rpc->pf_guided_spec, rpc->pf_guided_len);
+                    }
+                }
             }
         }
     } else if (cmd == CMD_MOVE_SLOT) {
@@ -2129,10 +2164,35 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             const int slot_idx = i * k_ver + (take - 1);
                             int32_t nt = vr.target_tokens[size_t(slot_idx)];
                             float lp = 0.0f;
+                            GuidedDecoder* gd = guided_ctx ? guided_ctx->get(i) : nullptr;
+                            GuidedMaskStats gs{};
                             if (rpc->sp[eff_r][i].need_cpu_logits()) {
                                 engine.download_slot_logits(slot_idx, logits_tmp);
-                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][i], &slot_hist[i]);
+                                const bool apply_gd = (gd != nullptr && rpc->dp_guided_need_tok0[eff_r][i] != 0);
+                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][i], &slot_hist[i],
+                                                   apply_gd ? gd : nullptr, apply_gd ? &gs : nullptr);
                                 if (rpc->sp[eff_r][i].want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
+                                if (gd) {
+                                    rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                    gd->advance(nt);
+                                    if (apply_gd) flush_gstats(gs);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                }
+                            } else if (gd != nullptr) {
+                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                const bool need_mask = (rpc->dp_guided_need_tok0[eff_r][i] != 0);
+                                if (!need_mask || gd->is_unconstrained() || gd->is_token_allowed(nt)) {
+                                    gd->advance(nt);
+                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                } else {
+                                    engine.download_slot_logits(slot_idx, logits_tmp);
+                                    nt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
+                                    gd->advance(nt);
+                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    flush_gstats(gs);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                }
                             }
                             slot_hist[i].add_gen(nt);
                             rpc->out_tokens[eff_r][i] = nt;
@@ -2415,14 +2475,46 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             const int slot_idx = i * k_ver + (take - 1);
                             int32_t nt = vr.target_tokens[size_t(slot_idx)];
                             float lp = 0.0f;
+                            GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
+                            GuidedMaskStats gs{};
+                            bool defer_tp4_fix = false;
                             if (rpc->sp[eff_r][s].need_cpu_logits()) {
                                 engine.download_slot_logits(slot_idx, logits_tmp);
-                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][s], &slot_hist[s]);
+                                const bool apply_gd = (gd != nullptr && rpc->dp_guided_need_tok0[eff_r][s] != 0);
+                                nt = sample_logits(logits_tmp, rpc->sp[eff_r][s], &slot_hist[s],
+                                                   apply_gd ? gd : nullptr, apply_gd ? &gs : nullptr);
                                 if (rpc->sp[eff_r][s].want_logprobs) lp = compute_token_logprob(logits_tmp, nt);
+                                if (gd) {
+                                    rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                    gd->advance(nt);
+                                    if (apply_gd) flush_gstats(gs);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                }
+                            } else if (gd != nullptr) {
+                                rpc->guided_steps_total.fetch_add(1, std::memory_order_relaxed);
+                                const bool need_mask = (rpc->dp_guided_need_tok0[eff_r][s] != 0);
+                                if (!need_mask || gd->is_unconstrained() || gd->is_token_allowed(nt)) {
+                                    gd->advance(nt);
+                                    rpc->guided_fast_accepts_total.fetch_add(1, std::memory_order_relaxed);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                } else if (!tp4 || tp4_gathered_all) {
+                                    engine.download_slot_logits(slot_idx, logits_tmp);
+                                    nt = gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs);
+                                    gd->advance(nt);
+                                    rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
+                                    flush_gstats(gs);
+                                    guided_ctx->schedule_shadow_prefetch(gd);
+                                } else {
+                                    dp_g_fix_slot[i] = slot_idx;
+                                    rpc->dp_guided_need_gather[eff_r] = 1;
+                                    defer_tp4_fix = true;
+                                }
                             }
-                            slot_hist[s].add_gen(nt);
-                            rpc->out_tokens[eff_r][s] = nt;
-                            rpc->out_logprobs[eff_r][s] = lp;
+                            if (!defer_tp4_fix) {
+                                slot_hist[s].add_gen(nt);
+                                rpc->out_tokens[eff_r][s] = nt;
+                                rpc->out_logprobs[eff_r][s] = lp;
+                            }
                         }
                         continue;
                     }
@@ -2499,14 +2591,23 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                             const int s = sb + i;
                             if (dp_g_fix_slot[i] < 0) continue;
                             GuidedDecoder* gd = guided_ctx ? guided_ctx->get(s) : nullptr;
-                            const int n_ok = -(rpc->out_count[eff_r][s]) - 1;
                             engine.download_slot_logits(dp_g_fix_slot[i], logits_tmp);
                             const int32_t fixed = gd ? gd->argmax_allowed_logits(logits_tmp.data(), logits_tmp.size(), &gs)
                                                      : argmax_logits(logits_tmp);
-                            if (gd) gd->advance(fixed);
-                            rpc->out_multi[eff_r][s][n_ok] = fixed;
-                            for (int k = 0; k <= n_ok; ++k) slot_hist[s].add_gen(rpc->out_multi[eff_r][s][k]);
-                            rpc->out_count[eff_r][s] = n_ok + 1;
+                            if (gd) {
+                                gd->advance(fixed);
+                                guided_ctx->schedule_shadow_prefetch(gd);
+                            }
+                            if (rpc->dp_is_prefill[eff_r][s]) {
+                                slot_hist[s].add_gen(fixed);
+                                rpc->out_tokens[eff_r][s] = fixed;
+                                rpc->out_logprobs[eff_r][s] = 0.0f;
+                            } else {
+                                const int n_ok = -(rpc->out_count[eff_r][s]) - 1;
+                                rpc->out_multi[eff_r][s][n_ok] = fixed;
+                                for (int k = 0; k <= n_ok; ++k) slot_hist[s].add_gen(rpc->out_multi[eff_r][s][k]);
+                                rpc->out_count[eff_r][s] = n_ok + 1;
+                            }
                             rpc->guided_mask_interventions_total.fetch_add(1, std::memory_order_relaxed);
                         }
                         flush_gstats(gs);

@@ -1004,7 +1004,8 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
                                    int num_blocks, const uint8_t* const* block_ptrs,
                                    const uint8_t* ckpt_src, size_t ckpt_bytes,
                                    const int32_t* prefix_tokens,
-                                   bool zero_copy_views) {
+                                   bool zero_copy_views,
+                                   bool allow_sharded_ag) {
     drain_c1_commit();
     drain_pf_lookahead();
     if (slot == 0) c1_deferred_ingest_pending_ = false;
@@ -1295,9 +1296,10 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
     };
 
     // 4-Way Sharded H2D + HCCL AllGather over Gaudi2's RoCE fabric (4x less host PCIe + 4x less host RAM traffic!):
-    const int shard_blocks = (comm_ != nullptr && cfg_.world_size > 1 && !host_kv_.enabled() && !kv_.paged_idx)
-                                 ? (num_blocks / cfg_.world_size)
-                                 : 0;
+    const int shard_blocks =
+        (allow_sharded_ag && comm_ != nullptr && cfg_.world_size > 1 && !host_kv_.enabled() && !kv_.paged_idx)
+            ? (num_blocks / cfg_.world_size)
+            : 0;
     const bool use_sharded_ag = (shard_blocks >= 4);
     const int aligned_blocks = use_sharded_ag ? (shard_blocks * cfg_.world_size) : 0;
 

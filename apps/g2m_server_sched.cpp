@@ -845,10 +845,25 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 req->kv_reserved_tokens = 0;
                 req->kv_grow_defer_pos = 0;
                 lazy_parks[size_t(r)].enter_park_pending(s, std::move(pm), mono_now_ns());
+                if (req && !req->guided_wire_spec.empty()) {
+                    if (single_dp) {
+                        guided_ctx.clear_slot(s);
+                    } else {
+                        rpc->pf_target_rank = r;
+                        rpc->pf_target_slot = s;
+                        rpc->pf_reset_slot = 0;
+                        rpc->pf_start_off = -1;
+                        rpc->pf_n_tokens = 0;
+                        rpc->pf_guided_bind = 1;
+                        rpc->pf_guided_len = 0;
+                        dispatch_cmd(CMD_SLOT_PREPARE);
+                    }
+                }
                 sync_park_gauges();
             } else {
                 // Phase 4A W3 (4e + paged idx_k + host_offload): Synchronous worker detach + page/host release BEFORE Rank-0 unlease/PUNCH_HOLE!
-                if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled() || (req && req->prefix_lease_id != 0)) {
+                if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled() || (req && req->prefix_lease_id != 0) ||
+                    (req && !req->guided_wire_spec.empty())) {
                     rpc->rel_target_rank = (single_dp || (req && req->c1_replicated)) ? -1 : r;
                     rpc->rel_slot = s;
                     dispatch_cmd(CMD_SLOT_RELEASE);
@@ -1593,23 +1608,164 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 }
 
                 std::vector<uint8_t> done_pf(placed.size(), 0);
-                // P8-3: Unified Short-Prompt Batched Prefill Queue
+                // P8-3 + Plan 2 (2A guided + 2B Radix full_40l / ResumeParked short-tail): Unified Batched Prefill Queue
                 if (http_batch_prefill && (active_count > 0 || placed.size() >= 2)) {
+                    auto fill_guided_rpc = [&](const std::shared_ptr<RequestState>& r_ptr) {
+                        const size_t glen = std::min(r_ptr->guided_wire_spec.size(), kMaxGuidedSpecBytes);
+                        rpc->pf_guided_len = uint32_t(glen);
+                        rpc->pf_guided_bind = 1;
+                        rpc->pf_guided_need_tok0 = (glen > 0 && r_ptr->guided_need_tok0) ? 1 : 0;
+                        if (glen > 0) std::memcpy(rpc->pf_guided_spec, r_ptr->guided_wire_spec.data(), glen);
+                    };
                     bool any_admitted = false;
                     for (size_t i = 0; i < placed.size(); ++i) {
-                        const auto& pl = placed[i];
-                        if (pl.resumed_from_park) continue;
+                        auto& pl = placed[i];
                         const size_t plen = pl.req->prompt_ids.size();
                         if (pl.req->req_prompt_logprobs >= 0) continue;
-                        if (!pl.req->vl_rpc_spans.empty()) continue;  // Never route VL requests through DSpark batch prefill!
-                        if (!pl.req->guided_wire_spec.empty()) continue;  // Route guided requests through standard prefill for Token-0 validation!
-                        if (plen == 0 || plen > size_t(batch_pf_max_len)) continue;
-                        if (probe_hit_len(pl.req->prompt_ids) > 0) continue;
+                        if (!pl.req->vl_rpc_spans.empty() || !pl.req->vl_prefix_spans.empty()) continue;  // Never route VL requests through DSpark batch prefill!
+                        if (plen == 0) continue;
+                        // Fail-closed seq cap & page reservation guard (prevents unreserved page crossing near 8192 boundary)
+                        if (int(plen) + Dsv41Engine::kVerifyBlockK > gen_seq_cap) continue;
+                        if (engine.kv_paged_enabled() &&
+                            KvGeometry::pages_for_tokens(int(plen) + Dsv41Engine::kVerifyBlockK) > pl.req->kv_reserved_pages) {
+                            continue;
+                        }
+                        if (pl.resumed_from_park) {
+                            // Plan 2B: ResumeParked short-tail (in-place or multi-way CMD_COPY_SLOT fork)
+                            const int start_off = pl.resume_start_off;
+                            const int rmin = pl.resume_replay_min_pos;
+                            const int delta = int(plen) - start_off;
+                            if (start_off <= 0 || delta <= 0 || delta > batch_pf_max_len) continue;
+                            if (rmin != 0 && (start_off - rmin) < 128) continue;
+                            rpc->pf_target_rank = single_dp ? -1 : pl.r;
+                            rpc->pf_target_slot = pl.s;
+                            rpc->pf_reset_slot = 0;
+                            rpc->pf_start_off = start_off;
+                            rpc->pf_n_tokens = int32_t(plen);
+                            std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
+                            fill_guided_rpc(pl.req);
+                            dispatch_cmd(CMD_SLOT_PREPARE);
+                            done_pf[i] = 1;
+                            reserved_mask[pl.r][pl.s] = false;
+                            pl.req->prefilling = true;
+                            pl.req->pf_off = start_off;
+                            pl.req->pf_need_reset = false;
+                            pl.req->pos = start_off;
+                            pl.req->replay_min_pos = rmin;
+                            pl.req->last_saved_pfx_len = pl.resume_last_saved_pfx_len;
+                            pl.req->cached_prompt_tokens.store(start_off, std::memory_order_relaxed);
+                            pl.req->c1_replicated = false;
+                            pl.saved_park_meta = ParkedSlotMeta{};
+                            slots[pl.r][pl.s] = pl.req;
+                            ++active_count;
+                            any_admitted = true;
+                            park_resumes_total.fetch_add(1, std::memory_order_relaxed);
+                            if (pfx_enabled) {
+                                pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
+                                pfx_hits_gauge.fetch_add(1, std::memory_order_relaxed);
+                                pfx_saved_toks_gauge.fetch_add(uint64_t(start_off), std::memory_order_relaxed);
+                                pfx_last_restore_us_gauge.store(0ull, std::memory_order_relaxed);
+                                pfx_restore_count_gauge.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            continue;
+                        }
+                        const int hit_probe = probe_hit_len(pl.req->prompt_ids);
+                        if (hit_probe > 0) {
+                            // Plan 2B: Radix full_40l short-tail hit directly loaded into target slot pl.s
+                            if (!pfx_enabled || !pfx_radix_en) continue;
+                            PrefixRadixDir::MatchResult radix_hit =
+                                radix_dir.find_best(pl.req->prompt_ids, server_replay_tail(), nullptr);
+                            if (!radix_hit.evicted_slots.empty()) dispatch_local_evicts(radix_hit.evicted_slots);
+                            sync_radix_gauges();
+                            const bool hit_ok =
+                                radix_hit.found &&
+                                radix_hit.full_40l &&
+                                radix_hit.ckpt_slot >= 0 &&
+                                radix_hit.ckpt_bytes > 0 &&
+                                !radix_hit.block_slots.empty() &&
+                                radix_hit.prefix_len > 0 &&
+                                radix_hit.prefix_len < int(plen) &&
+                                (int(plen) - radix_hit.prefix_len) <= batch_pf_max_len &&
+                                (radix_hit.replay_min_pos == 0 ||
+                                 (radix_hit.prefix_len - radix_hit.replay_min_pos) >= 128);
+                            if (!hit_ok) continue;  // Fail-closed back to standard single-channel path
+                            if (pfx_shm_share_en && engine.host_kv_offload_enabled() && radix_hit.ckpt_id != 0) {
+                                pl.req->prefix_lease_id = radix_dir.acquire_lease_for_ckpt(radix_hit.ckpt_id);
+                            }
+                            if (radix_hit.ckpt_id != 0) {
+                                update_req_radix_pin(pl.req, radix_hit.ckpt_id, /*running=*/true);
+                            }
+                            sync_radix_gauges();
+                            const auto t_rst0 = std::chrono::steady_clock::now();
+                            rpc->pf_vl_span_cnt = 0;
+                            rpc->pf_n_tokens = int32_t(plen);
+                            std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
+                            rpc->pfx_use_radix = 1;
+                            rpc->pfx_shm_share = pfx_shm_share_en ? 1 : 0;
+                            rpc->pfx_slot = pl.s;
+                            rpc->pfx_owner_rank = single_dp ? -1 : pl.r;
+                            rpc->pfx_len = radix_hit.prefix_len;
+                            rpc->pfx_replay_min_pos = radix_hit.replay_min_pos;
+                            rpc->pfx_full_40l = 1;
+                            rpc->pfx_num_blocks = int32_t(radix_hit.block_slots.size());
+                            rpc->pfx_ckpt_slot = radix_hit.ckpt_slot;
+                            rpc->pfx_ckpt_bytes = radix_hit.ckpt_bytes;
+                            for (size_t b = 0; b < radix_hit.block_slots.size(); ++b) {
+                                rpc->pfx_block_slots[b] = radix_hit.block_slots[b];
+                            }
+                            fill_guided_rpc(pl.req);
+                            dispatch_cmd(CMD_PREFIX_LOAD);
+                            if (prompt_lookup_enabled &&
+                                radix_hit.prefix_len >= int(shared_lookup_pool.min_prefix_tokens())) {
+                                const PrefixHash128 ph = PrefixHash128::advance(
+                                    PrefixHash128::seed(), pl.req->prompt_ids.data(), radix_hit.prefix_len);
+                                shared_lookup_pool.register_prefix(ph.h1, ph.h2, pl.req->prompt_ids.data(),
+                                                                   size_t(radix_hit.prefix_len));
+                                pl.req->own_prefix_hash_h1 = ph.h1;
+                                pl.req->own_prefix_hash_h2 = ph.h2;
+                            }
+                            const uint64_t rst_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t_rst0).count());
+                            pfx_last_restore_us_gauge.store(rst_us, std::memory_order_relaxed);
+                            pfx_total_restore_us_gauge.fetch_add(rst_us, std::memory_order_relaxed);
+                            pfx_restore_count_gauge.fetch_add(1, std::memory_order_relaxed);
+                            pfx_prompt_toks_gauge.fetch_add(uint64_t(plen), std::memory_order_relaxed);
+                            pfx_hits_gauge.fetch_add(1, std::memory_order_relaxed);
+                            pfx_saved_toks_gauge.fetch_add(uint64_t(radix_hit.prefix_len), std::memory_order_relaxed);
+                            done_pf[i] = 1;
+                            reserved_mask[pl.r][pl.s] = false;
+                            pl.req->prefilling = true;
+                            pl.req->pf_off = radix_hit.prefix_len;
+                            pl.req->pf_need_reset = false;
+                            pl.req->pos = radix_hit.prefix_len;
+                            pl.req->replay_min_pos = radix_hit.replay_min_pos;
+                            pl.req->last_saved_pfx_len = radix_hit.prefix_len;
+                            pl.req->cached_prompt_tokens.store(radix_hit.prefix_len, std::memory_order_relaxed);
+                            pl.req->c1_replicated = false;
+                            slots[pl.r][pl.s] = pl.req;
+                            ++active_count;
+                            any_admitted = true;
+                            continue;
+                        }
+                        if (plen > size_t(batch_pf_max_len)) continue;
+                        // Plan 2A: Cold short prompt (now supports guided_wire_spec & sampling penalties)
+                        bool need_reset_in_dp = true;
+                        if (!pl.req->guided_wire_spec.empty() || pl.req->sp.has_penalties()) {
+                            rpc->pf_target_rank = single_dp ? -1 : pl.r;
+                            rpc->pf_target_slot = pl.s;
+                            rpc->pf_reset_slot = 1;
+                            rpc->pf_start_off = -1;
+                            rpc->pf_n_tokens = int32_t(plen);
+                            std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
+                            fill_guided_rpc(pl.req);
+                            dispatch_cmd(CMD_SLOT_PREPARE);
+                            need_reset_in_dp = false;  // Already reset + hist populated + guided bound; avoid wiping FSM!
+                        }
                         done_pf[i] = 1;
                         reserved_mask[pl.r][pl.s] = false;
                         pl.req->prefilling = true;
                         pl.req->pf_off = 0;
-                        pl.req->pf_need_reset = true;
+                        pl.req->pf_need_reset = need_reset_in_dp;
                         pl.req->pos = 0;
                         pl.req->replay_min_pos = 0;
                         pl.req->c1_replicated = false;
@@ -1986,6 +2142,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     rpc->pfx_use_radix = 1;
                                     rpc->pfx_shm_share = pfx_shm_share_en ? 1 : 0;
                                     rpc->pfx_slot = dummy_slot;
+                                    rpc->pfx_owner_rank = -1;
+                                    rpc->pf_guided_bind = 0;
+                                    rpc->pf_guided_len = 0;
                                     rpc->pfx_len = radix_hit.prefix_len;
                                     rpc->pfx_replay_min_pos = radix_hit.replay_min_pos;
                                     rpc->pfx_full_40l = radix_hit.full_40l ? 1 : 0;
@@ -2367,15 +2526,17 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                 d.reason = reason;
                 round_deliveries.push_back(std::move(d));
             };
-            auto deliver_first_token_async = [&](int r, int s, int32_t next_tok, float next_lp) {
+            auto deliver_first_token_async = [&](int r, int s, int32_t next_tok, float next_lp,
+                                                 bool defer_free = false) -> bool {
                 auto req = slots[r][s];
                 req->t_first_tok = std::chrono::steady_clock::now();
                 req->has_first_tok.store(true, std::memory_order_release);
                 req->pos = int(req->prompt_ids.size());
                 if ((!req->ignore_eos && is_stop_tok(next_tok)) || req->cancelled.load(std::memory_order_acquire)) {
                     queue_delivery(req, nullptr, nullptr, 0, true, "stop");
+                    if (defer_free) return true;
                     free_slot(r, s, /*allow_post_decode=*/false);
-                    return;
+                    return false;
                 }
                 req->gen_count = 1;
                 req->last_tok = next_tok;
@@ -2399,7 +2560,11 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                     }
                 }
                 queue_delivery(req, &next_tok, &next_lp, 1, done, first_reason);
-                if (done) free_slot(r, s, /*allow_post_decode=*/false);
+                if (done) {
+                    if (defer_free) return true;
+                    free_slot(r, s, /*allow_post_decode=*/false);
+                }
+                return false;
             };
             auto deliver_burst = [&](int r, int s, const int32_t* toks, const float* lps, int n_emit, bool spec_step) {
                 auto req = slots[r][s];
@@ -3016,12 +3181,14 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             rpc->dp_has_pre_draft[r][s] = 0;
                             rpc->dp_has_pre_tree[r][s] = 0;
                             rpc->dp_guided_active[r][s] = 0;
+                            rpc->dp_guided_need_tok0[r][s] = 0;
                             if (slots[r][s]) {
                                 auto& req = slots[r][s];
                                 rpc->active_mask[r][s] = 1;
                                 rpc->sp[r][s] = req->sp;
                                 rpc->sp[r][s].seed = req->next_seed();
                                 rpc->dp_guided_active[r][s] = req->guided_wire_spec.empty() ? 0 : 1;
+                                rpc->dp_guided_need_tok0[r][s] = (!req->guided_wire_spec.empty() && req->guided_need_tok0) ? 1 : 0;
                                 if (req->prefilling) {
                                     const int plen = int(req->prompt_ids.size());
                                     const int rem = plen - req->pf_off;
@@ -3094,6 +3261,12 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         }
                     }
                     rpc->dp_all_pre_draft = (!any_prefill && any_decode && all_dp_hit) ? 1 : 0;
+                    struct PostDpPfSave {
+                        int r;
+                        int s;
+                        bool need_free;
+                    };
+                    std::vector<PostDpPfSave> post_dp_pf_saves;
                     if (run_spec_dp) {
                         g2m::DynKDecision dk_dec{};
                         int max_dk_ctx = 0;
@@ -3183,7 +3356,9 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                                     req->pos = req->pf_off;
                                     if (rpc->dp_pf_final[r][s]) {
                                         req->prefilling = false;
-                                        deliver_first_token_async(r, s, rpc->out_tokens[r][s], rpc->out_logprobs[r][s]);
+                                        const bool need_free = deliver_first_token_async(
+                                            r, s, rpc->out_tokens[r][s], rpc->out_logprobs[r][s], /*defer_free=*/true);
+                                        post_dp_pf_saves.push_back({r, s, need_free});
                                     }
                                 } else {
                                     if (rpc->mtp_varlen_enable) {
@@ -3224,6 +3399,33 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                         }
                     }
                     flush_deliveries(round_deliveries);
+                    for (const auto& item : post_dp_pf_saves) {
+                        if (auto& req = slots[item.r][item.s]) {
+                            if (!req->cancelled.load(std::memory_order_acquire) && !req->cb_tripped &&
+                                pfx_enabled && pfx_radix_en && req->req_prompt_logprobs < 0 &&
+                                (pfx_shm_share_en || single_dp)) {
+                                const int p_save = strict_prompt_save_pos(int(req->prompt_ids.size()));
+                                const bool rmin_ok = (req->replay_min_pos == 0) ||
+                                                     ((p_save - req->replay_min_pos) >= 128);
+                                if (p_save >= PrefixKvLayout::kBlockTokens &&
+                                    p_save > req->last_saved_pfx_len && rmin_ok) {
+                                    uint64_t cid = 0;
+                                    if (maybe_save_prefix(item.s, item.r, req->prompt_ids.data(), p_save,
+                                                          req->replay_min_pos, /*full_40l=*/true,
+                                                          /*is_post_decode=*/false,
+                                                          &req->own_prefix_hash_h1,
+                                                          &req->own_prefix_hash_h2,
+                                                          &cid, nullptr)) {
+                                        req->last_saved_pfx_len = p_save;
+                                        if (cid != 0) update_req_radix_pin(req, cid, /*running=*/true);
+                                    }
+                                }
+                            }
+                            if (item.need_free) {
+                                free_slot(item.r, item.s, /*allow_post_decode=*/false);
+                            }
+                        }
+                    }
                     const double dt_dec_s =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
                     const uint64_t gen_after = total_gen_tokens.load(std::memory_order_relaxed);
@@ -3274,6 +3476,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
     };
     for (int r = 0; r < sched_world; ++r) {
         for (int s = 0; s < slots_per_rank; ++s) {
+            if (slots[r][s] && r == 0) guided_ctx.clear_slot(s);
             abort_req_cleanup(slots[r][s]);
         }
     }
