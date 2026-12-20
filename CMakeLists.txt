@@ -146,6 +146,9 @@ target_link_libraries(g2m_server PRIVATE g2m_core g2m_text g2m_httplib)
 target_compile_options(g2m_server PRIVATE -Wall -Wextra)
 
 # L0 Unit & Architectural Isolation Tests
+add_executable(test_models_metadata tools/test_models_metadata.cpp)
+target_include_directories(test_models_metadata PRIVATE apps third_party)
+
 add_executable(test_sram_layout tools/test_sram_layout.cpp)
 target_include_directories(test_sram_layout PRIVATE include)
 

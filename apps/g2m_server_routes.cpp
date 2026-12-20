@@ -2214,17 +2214,8 @@ void register_server_routes(httplib::Server& svr, ServerRuntimeContext& ctx) {
         handle_metrics(ctx, res);
     });
     svr.Get("/v1/models", [&ctx](const httplib::Request&, httplib::Response& res) {
-        ojson m;
-        m["id"] = ctx.args.served_name;
-        m["object"] = "model";
-        m["created"] = std::time(nullptr);
-        m["owned_by"] = "g2m";
-        m["max_model_len"] = ctx.args.max_seq_len;
-        m["root"] = ctx.args.ckpt_dir;
-        ojson j;
-        j["object"] = "list";
-        j["data"] = ojson::array({m});
-        res.set_content(j.dump(), "application/json");
+        res.set_content(build_models_response(ctx.models_metadata(), std::time(nullptr)).dump(),
+                        "application/json");
     });
     svr.Post("/tokenize", [&ctx](const httplib::Request& req, httplib::Response& res) {
         handle_tokenize(ctx, req, res);

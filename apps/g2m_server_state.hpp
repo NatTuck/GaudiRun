@@ -1,5 +1,6 @@
 #pragma once
 
+#include "g2m_models_metadata.hpp"
 #include "g2m_server_internal.hpp"
 #include "httplib/httplib.h"
 
@@ -230,6 +231,26 @@ struct ServerRuntimeContext {
           pfx_disk(pd),
           radix_dir(rd),
           roce_monitor(a.roce_sysfs_dir) {}
+
+    ModelsMetadata models_metadata() const {
+        ModelsMetadata m;
+        m.served_name = args.served_name;
+        m.ckpt_dir = args.ckpt_dir;
+        m.max_seq_len = args.max_seq_len;
+        m.default_max_tokens = default_max_tokens;
+        // Full VL serving requires both the sidecar endpoint (handle_gen gate)
+        // and the checkpoint's 40x384 VL router bias (dsv41_layer_emit gate).
+        m.supports_vision = (vision_client != nullptr) && vision_client->enabled() &&
+                            backend.capabilities().supports_vision;
+        m.supports_reasoning = (think_end_id >= 0);
+        m.supports_prompt_caching = (pfx_budget_mb > 0);
+        m.supports_function_calling = true;
+        m.supports_prompt_logprobs = true;
+        m.spec_decoding = use_dspark;
+        m.default_temperature = double(default_temperature);
+        m.default_top_p = double(default_top_p);
+        return m;
+    }
 
     bool is_stop_tok(int32_t nt) const noexcept {
         return (eos_id >= 0 && nt == eos_id) || (eot_id >= 0 && nt == eot_id);

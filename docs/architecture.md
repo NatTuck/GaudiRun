@@ -109,7 +109,7 @@ Intel Gaudi2 HL-225 exposes `94.9687 GiB` usable HBM per card and a fixed `256 M
 | :--- | :--- |
 | `apps/g2m_server.cpp` | Multi-rank fork/bootstrap, SHM/RPC lifecycle, async-signal-safe `SIGINT`/`SIGTERM` self-pipe & bounded `/dev/accel` graceful teardown (`--shutdown-timeout-sec`) |
 | `apps/g2m_server_cli.cpp` | CLI flag parsing & validation (`0` net new `G2M_*` env vars), chat/VL template helpers, per-rank HBM telemetry publish |
-| `apps/g2m_server_routes.cpp` | OpenAI HTTP/SSE routes (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`), drain guard (`503`), Bearer auth, structured `/health`, and Prometheus `/metrics` |
+| `apps/g2m_server_routes.cpp` | OpenAI HTTP/SSE routes (`/v1/chat/completions`, `/v1/completions`, `/v1/models` with Olla/Nest-compatible capability metadata, `/tokenize`), drain guard (`503`), Bearer auth, structured `/health`, and Prometheus `/metrics` |
 | `apps/g2m_server_sched.cpp` | Continuous-batching scheduler loop, DualPath rank placement, chunked prefill anti-stall slicing (Gate 9), async token delivery & rolling ITL capture |
 | `apps/g2m_server_rpc.cpp` | Collective multi-rank RPC dispatch, DSpark/DFly2 stochastic Eq.11 verification, Prompt Lookup trees, and Guided FSM logit hooks |
 
