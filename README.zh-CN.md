@@ -2,12 +2,13 @@
 
 # GaudiRun
 
-面向 **DeepSeek-V4.1-Flash** 的 4 卡 / 8 卡 Intel Gaudi2（HL-225）独立 C++20 推理引擎
+面向 **DeepSeek-V4.1-Flash** 与 **Mistral 5** 的 1 卡–8 卡 Intel Gaudi2（HL-225）多模型独立 C++20 推理引擎
 
-[![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash-4F46E5.svg)](#实测性能)
+[![Models](https://img.shields.io/badge/Models-DeepSeek--V4.1--Flash_%7C_Mistral_5-4F46E5.svg)](#实测性能)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
-[![Hardware](https://img.shields.io/badge/Intel_Gaudi2-HL--225_96GB-0071C5.svg)](docs/architecture.md)
+[![Hardware](https://img.shields.io/badge/Intel_Gaudi2-1x--8x_HL--225-0071C5.svg)](#快速上手与工况预设)
+[![Prefill](https://img.shields.io/badge/Cold_Prefill-Up_to_35.8K_tok%2Fs-0EA5E9.svg)](#长文预填16k-到-1m与-nvme-持久化前缀缓存)
 [![Context](https://img.shields.io/badge/Context-1M_Tokens-2E8B57.svg)](#长文预填16k-到-1m与-nvme-持久化前缀缓存)
 [![Multimodal](https://img.shields.io/badge/Vision_%26_Video-0_B_HBM-FF6F00.svg)](#宿主机-cpu-图像与视频理解)
 
@@ -26,17 +27,34 @@
 
 ---
 
-**GaudiRun** 是一个主攻 **`DeepSeek-V4.1-Flash`**（384 专家 MoE、40 层、原生 1M 上下文与视觉多模态）的 4 卡 / 8 卡 Intel Gaudi2（HL-225）独立 C++20 推理引擎，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。它直接向 Gaudi2 硬件队列提交预构建的静态命令流，通过压缩分页 KV 与主机内存卸载在 4 卡 384 GiB 显存上也能稳跑 1M 上下文与 64 并发，并把 `DeepSeek-V4.1-Flash` 的视觉和视频编码放到宿主机 CPU 上完成，把加速卡显存完整留给大语言模型。在旗舰 `DeepSeek-V4.1-Flash` 后端之下，底层运行时、分页 KV、前缀缓存、自适应推测与服务网关保持模型无关，方便后续接入更多 MoE 或稠密模型。
+**GaudiRun** 是一个面向 **1 卡–8 卡 Intel Gaudi2（HL-225）** 的多模型独立 C++20 推理引擎，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。单个统一的 `g2m_server` 二进制（`--arch auto | dsv41 | mistral5`）同时内置旗舰 **`DeepSeek-V4.1-Flash`**（384 专家 MoE、40 层、1M 上下文、零显存宿主机 CPU 视觉与视频）与生产级 **`Mistral 5`（`NemoChonk-Nano-95B-A7B-Preview`）**（512 专家 MXFP4 MoE、32 层 GDP + 8 层稀疏 MQA-DSA、MTP-3、HPU 原生 Pixtral 视觉与原生 RoCEv2 通信）。通过直接向 Gaudi2 硬件队列提交预构建的静态命令流，GaudiRun 在**长文 Prefill（预填）**上表现尤为突出：冷预填最高达 **`35.8K tok/s`**（`128K` 仅 `3.66 秒`，`1M` 仅 `40.95 秒`），内存 Radix 命中 **`1M` 仅 `1.48 秒`（`27.8 倍`）**，重启后 NVMe 持久化命中 **`100K` 仅 `0.288 秒`（`23.1 倍`）**，超 64K 部分前缀命中加速（PR #6；完整 P1 根治见栈式 PR #8）。底层六个核心静态库包含 `0` 个模型专属符号，方便低成本接入 Qwen3 / Qwen-MoE、GLM、DeepSeek-V5 等更多模型。
 
-针对不同卡数和业务场景，GaudiRun 为 **DeepSeek-V4.1-Flash** 提供三种运行模式：
+针对不同模型、卡数和业务场景，同一二进制提供四类生产运行模式：
 
-| 运行模式 | 适用场景 | 典型解码实测（无前缀缓存冷测） | 预填与长文能力 | 对应预设 |
+| 模型与运行模式 | 适用场景 | Prefill 与前缀复用亮点 | 典型解码实测（无前缀缓存冷测） | 对应预设 |
 | :--- | :--- | :--- | :--- | :--- |
-| **8 卡低延迟交互模式**（`DP2×TP4`） | 日常对话、代码助手、看图看视频 | 4K 单流 `236.8 tok/s`（`15.7 ms/步`）；代码提示词匹配达 `544~568 tok/s` | 冷预填 `18.0K~20.2K tok/s`；125K 并发预填前台零卡顿 | [预设一](#预设一8-卡日常交互多模态与-1m-长文) |
-| **8 卡高并发吞吐模式**（`DP8×EP8`） | 批量生成、高并发 API 服务 | 64 并发 4K / 16K 稳态 `4,037 / 4,094 tok/s`；128 并发峰值 `6,133 tok/s` | 冷预填 `30.0K~35.8K tok/s`；1M 冷预填 `25.6K tok/s`（`41.0 秒`）；支持纯显存 `32×1M` | [预设二](#预设二8-卡高并发批量服务) |
-| **4 卡紧凑长文模式**（`TP4×EP4`） | 4 卡节点跑超长上下文与多路服务 | 4K 单流 `184.5 tok/s`；120K 单流 `140.9~156.8 tok/s`；1M 64 并发 `1,324 tok/s` | 压缩 KV 加主机内存分页卸载，64 并发 1M 下保留 `1.53 GiB` 空闲显存 | [预设三](#预设三4-卡紧凑-1m-长文) |
+| **`DeepSeek-V4.1-Flash`** · 8 卡交互（`DP2×TP4`） | 日常对话、代码助手、看图看视频、1M | 冷预填 `18.0K~20.2K tok/s`（`1M 16.6K`）；超 64K 部分命中加速（PR #6；P1 见 PR #8） | 4K 单流 `236.8 tok/s`（`15.7 ms/步`）；提示词匹配 `544~568 tok/s`；125K 并发预填零卡顿 | [预设一](#预设一8-卡日常交互多模态与-1m-长文) |
+| **`DeepSeek-V4.1-Flash`** · 8 卡吞吐（`DP8×EP8`） | 批量生成、高并发 API 服务、极速冷预填 | **冷预填 `30.0K~35.8K tok/s`**（`128K 3.66 秒`、**`1M 25.6K` / `40.95 秒`**）；`1M` Radix `1.48 秒` | 64 并发 4K / 16K 稳态 `4,037 / 4,094 tok/s`；128 并发峰值 `6,133 tok/s`；纯显存 `32×1M` | [预设二](#预设二8-卡高并发批量服务) |
+| **`DeepSeek-V4.1-Flash`** · 4 卡紧凑（`TP4×EP4`） | 4 卡节点跑 1M 长文与多路服务 | 压缩 KV 加主机内存卸载（保留 `1.53 GiB`）；`pf128_` 4K/8K idx `-33%~-43%` | 4K 单流 `184.5 tok/s`；120K 单流 `140.9~156.8 tok/s`；1M 64 并发 `1,324 tok/s` | [预设三](#预设三4-卡紧凑-1m-长文) |
+| **`Mistral 5`**（`NemoChonk-Nano-95B`） | 1/2/4 卡多拓扑（`DP4`/`TP2`/`TP4`/`DP2×TP2`）、HPU 视觉 | `2c TP2` 64K **`4.53K tok/s`**（`13.7 秒`）；`4c TP4` 64K **`4.72K~7.48K tok/s`**、`256K/1M 9/9` | `DP4` `C=32 1,277~1,293`；`TP2` `C=1 192.8/228.9`（`C=8 519`）；`TP4` `C=1 160~163`（`64K 178.9`） | [预设四](#预设四mistral-5nemochonk-nano-95b-a7b-preview1c2c-tp24c-tp4dp4dp2tp2--hpu-原生视觉) |
 
-> **测试环境与口径**：下文数据均在 4 卡或 8 卡 Intel Gaudi2 HL-225（单卡可用 HBM2e `94.97 GiB`，SynapseAI 1.24.1）搭配双路 Xeon Platinum 8375C（64 物理核，AVX-512）与本地 NVMe 盘的实机上测得，评测模型为 `DeepSeek-V4.1-Flash`（384 专家 MoE、40 层、原生 1M 上下文与视觉塔）。除非明确标出缓存命中，所有解码和预填结果均为无前缀缓存冷测。
+> **测试环境与口径**：下文数据均在 1 卡–8 卡 Intel Gaudi2 HL-225（单卡可用 HBM2e `94.97 GiB`，SynapseAI 1.24.1）搭配双路 Xeon Platinum 8375C（64 物理核，AVX-512）与本地 NVMe 盘的实机上测得。除非明确标出缓存命中，所有解码和预填结果均为无前缀缓存冷测。
+
+---
+
+## V2.0 相对旧版本主要更新（按重要性排序）
+
+1. **G2M-V2 多模型统一底座与 Mistral 5 生产后端**：完成六个模型无关核心静态库解耦（经 `check_layer_isolation.py --self-test` 校验 `0` 个 `dsv41|engram|mistral5` 符号泄漏），新增 `--arch auto | dsv41 | mistral5` 统一入口；正式内置 **`Mistral 5`（`NemoChonk-Nano-95B-A7B-Preview`）** 后端，支持 `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2×TP2` 全拓扑、**纯主机原生合成 MME 模板（555 文本 + 40 视觉，零 Synapse 捕获）**、HPU 原生 30 层 Pixtral 视觉塔与 `--comm-backend native` 原生 RoCEv2 集合通信。
+2. **极速冷预填与超 64K 部分前缀缓存恢复（Issue #5 / PR #6；栈式 PR #8 补齐 P1）**：冷预填最高达 `35.8K tok/s`（`1M` `25.6K tok/s` / `40.95 秒`），并引入 `overlap-pf256_(40L)`、Radix 优先于多 DP Parked 调度与非破坏 `usage.prompt_cache_timing`（PR #6）。栈式 PR #8 进一步落地 P1 永久优化（栈局部 8K MME Streaming Indexer、`pf128_` 4K/8K tile 与多 DP `CMD_PROMOTE_PARKED`）。
+3. **Engram RAM 防退化驻留与小内存 NVMe 分级缓存（PR #3 + P1-5）**：提供单文件 `G2EP0001`（264B 融合行，`188.83 GiB`）+ `MAP_SHARED` TinyLFU + 跨卡 singleflight + `io_uring` `O_DIRECT`，`128 GiB` 内存档即达满内存解码 `99.6%`；`HostTableResidency` 自动计入 `--prefix-cache-mb` 余量并配合 `MADV_DONTFORK`、异步重叠停机与 `g2m_engram_keeper`。
+4. **OpenAI 协议兼容性、默认采样对齐与 1 GiB 视觉缓存（PR #4 + 社区 P0）**：统一 `/v1/models` 能力元数据（`Co-authored-by: Nat Tuck`）；双模型默认省略 `temperature` 上调为 `1.0`（`top_p=1.0`），补齐 `min_p`、`repeat_penalty` 别名与 `[req #...]` `temp=/top_p=/min_p=` 日志；CPU 侧车与 HPU Pixtral 视觉默认 LRU 均扩容至 `1024 MiB`（纯宿主机内存，`+0 B HBM`）。
+5. **可重定位发行包、Docker 与稳定性加固**：新增 `/proc/self/exe/../tpc` 相对路径内核自动发现、`O(N log N)` Tekken 分词器（`32K` 无空格 `<25 ms`）、真实 256 MiB tmpfs `ENOSPC` 动态 LRU `FALLOC_FL_PUNCH_HOLE` 重试及全链路零泄漏 `SIGTERM` 退出（`241/241` 直接 TPC 内核、`0` GCC 警告、`0` ABI 失配）。
+
+### 重要修复（Hotfixes）
+- **默认 `T=0` 死循环与 Mistral 5 漏读 env**：修复省略 `temperature` 时 DeepSeek-V4.1 纯贪心死循环及 `make_m5_engine_cfg()` 忽略 `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P` 的漏洞。
+- **多 DP 共识死锁与 `/dev/shm` NUMA 大页保护**：修复 `DP2×TP4` `ResumeParked` 屏障死锁（`!dp_mode` 守卫）、多 DP 分块预填中间保存 `owner_r`、`PrefillStage` 升级前 `restore_last_logical_cidxs()`，并将 `PrefixShmPool` 改为按槽位惰性 `posix_fallocate` 以保护 NUMA 大页。
+- **Mistral 5 与多模态正确性**：修复 Tekken `is_control` `[TOOL_CALLS]/[ARGS]` 解码截断、GDP `b_out == b_in` 别名冲突、HPU Pixtral 11/17 分辨率尾块 NaN 以及 JPEG 4:2:0/4:2:2 解码堆越界。
+- **运行期竞态、参数校验与防御加固**：修复 `ShmBoard::bcast_i32[0]` `T>0` 覆盖竞态、畸形 `messages`/`role` 与 64 位整数溢出返回 HTTP `400`（零 `500`）、Pydantic Draft-07 `allOf`/`$ref` 解析、TP4 `last_verify_has_sparse_` 守卫及 `{6,8,12}` `n_slots` 对齐。
 
 ---
 
@@ -98,6 +116,8 @@ GaudiRun 默认开启的 `--smart-dyn-k auto` 会按实时接受率把验证直�
 | **`4c DP2×TP2`** | 4 卡（`--profile throughput`, `512K`） | `512K`、空闲 `21.3 GiB`（`cp=36.6 MiB`） | 双路 `TP2` 副本（`max_slots=16`） | `512K` 吞吐模式自动选择 | `C=8 546.1~571.8 tok/s` E2E |
 
 > **HPU 原生 Pixtral 视觉**：FP32 精度对照 `4/4` 通过（`cos 0.979~0.995`，PNG/JPEG 4:2:0/4:2:2 全零 NaN），端到端冒烟首字 `120.5 ms`，默认配备 `1024 MiB` 宿主机内存 SHA-256 特征 LRU 缓存（`+0 B` 额外 HBM）。
+>
+> **测试口径说明**：上表中 `2c TP2` 的 `C=1`（`192.8/228.9 tok/s` @ `mt=128, MTP=2.66, ITL P50=13.89 ms`；`173.4/187.4 tok/s` @ `mt=256, MTP=2.80`）测自短提示速度套件，而 `4c TP4` 的 `C=1`（`160.1~162.6 tok/s`）为 Wave P5 多域套件均值（`64K` 长文解码可达 `178.9 tok/s`）。
 
 ---
 
@@ -209,7 +229,7 @@ python3 tools/extract_dsv41_vision.py \
 
 > 监听端口（`8080`）、32 GiB 内存前缀缓存、自适应推测、提示词后缀匹配、结构化 JSON 解码、SCAL 配置发现与视觉路由偏置加载都已设为默认值，无需手动堆砌参数。
 
-### 三套工况预设
+### 四套工况预设
 
 #### 预设一：8 卡日常交互、多模态与 1M 长文
 
@@ -271,11 +291,11 @@ python3 tools/extract_mistral5_vision.py \
   --shm-dir /dev/shm/g2m/vision
 
 # 3) 启动 4 卡 Mistral 5（--arch auto 亦可按 G2EW0001 / tekken.json 自动识别）
+#    全部 555 个文本 + 40 个 Pixtral 视觉 MME 模板已由主机端原生合成，无需执行一次性 Synapse 捕获。
 ./build/g2m_server \
   --arch mistral5 --modules 0,1,2,3 \
   --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview \
   --weights /dev/shm/g2m/mistral5_nano.g2w \
-  --mme-desc ./mme_descs_m5 \
   --port 8082 --max-seq-len 131072 --prefix-cache-mb 16384 \
   --vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin
 ```
@@ -311,12 +331,11 @@ python3 tools/extract_mistral5_vision.py \
 
 > *8 卡 HTTP 端到端实测中，`10.8K tok/s` 仅用了 `62.6K` 预热 token 即喂入全新未见 `32K` 冷文；在纯 CPU 基准 `bench_engram_io` 中经 `6M` token 预热后（8 进程 `SP8`、`O_DIRECT`），全新未见 `32K` 预填可达 `40.7K tok/s`（盘读仅 `41.93 MiB`）。跨卡 singleflight 将 TP4 下 `4×` 重复盘读压降至 `1.00×`；`/health` 与 `/metrics` 实时导出驻留率、`other_claim_bytes`、`headroom_insufficient`、命中率、合并计数及 `io_uring` 状态。完整方法与分阶段数据见 [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md)。
 
-
 ### OpenAI 协议调用示例与默认采样策略
 
 `DeepSeek-V4.1-Flash` 与 `Mistral 5` 在客户端省略采样参数时均默认使用 **`temperature = 1.0`、`top_p = 1.0`**（对齐 OpenAI 协议并避免 DeepSeek-V4.1 贪心复读循环）；运维可通过 `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P` 环境变量覆盖服务端默认值。单请求支持 `temperature`、`top_p`、`top_k`、`min_p`（`[0, 1]`）、`repetition_penalty`（兼容别名 `repeat_penalty`，同时传时以 `repetition_penalty` 为准）、`presence_penalty`、`frequency_penalty` 与 `seed`；做确定性评测或基准测试时请显式传入 `"temperature": 0.0`。
 
-三套预设默认均监听 `http://127.0.0.1:8080`，默认模型名为 `DeepSeek-V4.1-Flash`：
+前三套 `DeepSeek-V4.1-Flash` 预设默认均监听 `http://127.0.0.1:8080`，默认模型名为 `DeepSeek-V4.1-Flash`（预设四 `Mistral 5` 示例监听 `8082`）：
 
 ```bash
 # 交互式文本对话（省略 temperature 时默认使用 1.0，top_p=1.0）
@@ -394,7 +413,7 @@ GaudiRun 在顶层做了两条路线选择。一是绕开动态图编译器，�
 
 ### 模型无关底座与新模型扩展
 
-`DeepSeek-V4.1-Flash` 是 GaudiRun 的旗舰生产后端，同时 V2 架构按可复用多模型 Gaudi2 推理底座构建。底层六个核心静态库（`libg2m_runtime.a`、`libg2m_ops.a`、`libg2m_serving.a`、`libg2m_vision.a`、`libg2m_text.a` 与 `libg2m_server_frontend.a`）经 `tools/check_layer_isolation.py` 校验包含 `0` 个模型专属符号（`dsv41`、`engram`、`mistral5`）。除 `DeepSeek-V4.1-Flash`（`--arch dsv41`）外，统一 `g2m_server` 二进制现已内置生产级 **`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview`** 后端（`--arch mistral5`），支持 `TP4` / `DP4` / `DP2×TP2`、HPU 原生 Pixtral 视觉与 `256K` 大海捞针（`64K` 与 `256K` 均 `3/3`）。`/v1/models` 同时导出兼容 Olla/Nest 的能力元数据（`max_model_len`、`default_max_tokens`、`supports_vision`、`input_modalities`、`output_modalities`、`supports_prompt_caching`、`supports_function_calling`、`supports_reasoning`、`thinking_levels`、`supports_speculative_decoding` 与采样默认值）。接入新的 MoE 或稠密模型时，只需实现 [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) 接口并编写对应层计算计划，即可直接复用整套底座能力：
+`DeepSeek-V4.1-Flash` 是 GaudiRun 的旗舰生产后端，同时 V2 架构按可复用多模型 Gaudi2 推理底座构建。底层六个核心静态库（`libg2m_runtime.a`、`libg2m_ops.a`、`libg2m_serving.a`、`libg2m_vision.a`、`libg2m_text.a` 与 `libg2m_server_frontend.a`）经 `tools/check_layer_isolation.py` 校验包含 `0` 个模型专属符号（`dsv41`、`engram`、`mistral5`）。除 `DeepSeek-V4.1-Flash`（`--arch dsv41`）外，统一 `g2m_server` 二进制现已内置生产级 **`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview`** 后端（`--arch mistral5`），支持 `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2×TP2`、主机端原生合成 MME 模板（零 Synapse 捕获）、HPU 原生 Pixtral 视觉、原生 RoCEv2 通信与 `64K` / `256K` / `1M` 大海捞针（`9/9`）。`/v1/models` 同时导出兼容 Olla/Nest 的能力元数据（`max_model_len`、`default_max_tokens`、`supports_vision`、`input_modalities`、`output_modalities`、`supports_prompt_caching`、`supports_function_calling`、`supports_reasoning`、`thinking_levels`、`supports_speculative_decoding` 与采样默认值）。接入新的 MoE 或稠密模型时，只需实现 [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) 接口并编写对应层计算计划，即可直接复用整套底座能力：
 
 - Direct-SCAL 静态命令流与 4 卡 / 8 卡多卡集合通信。
 - 分页 KV 内存池、主机内存卸载，以及内存加本地 NVMe 持久化前缀缓存。

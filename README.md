@@ -2,12 +2,13 @@
 
 # GaudiRun
 
-Standalone C++20 inference engine for **DeepSeek-V4.1-Flash** on 4x and 8x Intel Gaudi2 (HL-225)
+Standalone multi-model C++20 inference engine for **DeepSeek-V4.1-Flash** & **Mistral 5** on 1x–8x Intel Gaudi2 (HL-225)
 
-[![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1--Flash-4F46E5.svg)](#benchmarks)
+[![Models](https://img.shields.io/badge/Models-DeepSeek--V4.1--Flash_%7C_Mistral_5-4F46E5.svg)](#benchmarks)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](CMakeLists.txt)
-[![Hardware](https://img.shields.io/badge/Intel_Gaudi2-4x_%2F_8x_HL--225-0071C5.svg)](#quick-start)
+[![Hardware](https://img.shields.io/badge/Intel_Gaudi2-1x--8x_HL--225-0071C5.svg)](#quick-start)
+[![Prefill](https://img.shields.io/badge/Cold_Prefill-Up_to_35.8K_tok%2Fs-0EA5E9.svg)](#cold-prefill-16k-to-1m-and-persistent-nvme-cache)
 [![Context](https://img.shields.io/badge/Context-1M_Tokens-2E8B57.svg)](#cold-prefill-16k-to-1m-and-persistent-nvme-cache)
 [![Multimodal](https://img.shields.io/badge/Vision_%26_Video-0_B_HBM-FF6F00.svg)](#host-cpu-image-and-video-understanding)
 
@@ -26,17 +27,34 @@ Standalone C++20 inference engine for **DeepSeek-V4.1-Flash** on 4x and 8x Intel
 
 ---
 
-**GaudiRun** is a standalone, OpenAI-compatible C++20 inference engine built primarily for **DeepSeek-V4.1-Flash** (384-expert MoE, 40 layers, 1M context, native vision and video) on 4x and 8x Intel Gaudi2 (HL-225), with no PyTorch, vLLM, or runtime graph compilation. It submits pre-built static Direct-SCAL command buffers straight to Gaudi2 hardware queues, fits a full 1M-token context window even on 4 cards through compressed KV paging and host-RAM offload, and runs the DeepSeek-V4.1-Flash vision tower on the host CPU with zero accelerator HBM overhead. Underneath the flagship `DeepSeek-V4.1-Flash` backend, the runtime, KV paging, prefix caching, adaptive speculation, and serving layers remain strictly model-agnostic so additional MoE and dense architectures can plug in cleanly.
+**GaudiRun** is a standalone, multi-model, OpenAI-compatible C++20 inference engine for **1x–8x Intel Gaudi2 (HL-225)** with no PyTorch, vLLM, or runtime graph compilation. One unified `g2m_server` binary (`--arch auto | dsv41 | mistral5`) runs both flagship **DeepSeek-V4.1-Flash** (384-expert MoE, 40 layers, 1M context, zero-HBM host-CPU vision & video) and production **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** (512-expert MXFP4 MoE, 32 GDP + 8 Sparse MQA-DSA layers, MTP-3, on-HPU Pixtral Vision, native RoCEv2). By submitting pre-built static Direct-SCAL command buffers straight to Gaudi2 hardware queues, GaudiRun excels at **long-context prefill** — sustaining up to **`35.8K tok/s` cold prefill** (`128K` in `3.66 s`, `1M` in `40.95 s`), **`27.8x` warm Radix hits** (`1M` in `1.48 s`), **`23.1x` post-restart NVMe hits** (`100K` in `0.288 s`), and accelerated partial prefix hits beyond 64K (PR #6; full P1 recovery in stacked PR #8). Its six core static libraries carry `0` model-specific symbols, making it straightforward to onboard additional MoE or dense architectures (Qwen3 / Qwen-MoE, GLM, DeepSeek-V5).
 
-Measured on **DeepSeek-V4.1-Flash** across three operating modes from one server binary:
+Measured across two production model families from one server binary:
 
-| Operating Mode | Hardware Layout | Best Suited For | Verified DeepSeek-V4.1-Flash Highlights (Cold, Prefix Cache Off) |
-|---|---|---|---|
-| 8-card low-latency | 8x HL-225 (`DP2xTP4`) | Interactive chat, coding agents, multimodal, 1M context | `236.8 tok/s` at C=1 4K (`15.7 ms/step`), `544-568 tok/s` with Prompt Lookup, `0` stalls under 125K prefill |
-| 8-card high-throughput | 8x HL-225 (`DP8xEP8`) | High-concurrency serving (`C=32` to `128`), fast prefill | `4,037-4,094 tok/s` at C=64 (4K/16K), up to `6,133 tok/s` at C=128, `35.8K tok/s` cold prefill (128K) |
-| 4-card compact | 4x HL-225 (`TP4xEP4`) | Half-node 1M-context serving (up to `C=64`) | `184.5 tok/s` at C=1 4K (`20.1 ms/step`), `140.9 tok/s` at 120K offload, `1,324 tok/s` at 1M C=64 (`1.53 GiB` free HBM) |
+| Model & Mode | Hardware Layout | Best Suited For | Cold Prefill & Prefix Reuse Highlights | Decode Highlights (Cold, Prefix Cache Off) |
+|---|---|---|---|---|
+| **DeepSeek-V4.1-Flash** · 8c low-latency | 8x HL-225 (`DP2xTP4`) | Interactive chat, coding agents, multimodal, 1M | `18.0K–20.2K tok/s` cold (`1M 16.6K`); partial prefix hits beyond 64K accelerated (PR #6; P1 in PR #8) | `236.8 tok/s` C=1 4K (`15.7 ms/step`), `544–568 tok/s` Prompt Lookup, `0` stalls under 125K prefill |
+| **DeepSeek-V4.1-Flash** · 8c high-throughput | 8x HL-225 (`DP8xEP8`) | High-concurrency serving (`C=32–128`), fast prefill | **`30.0K–35.8K tok/s` cold** (`128K 3.66 s`, **`1M 25.6K` / `40.95 s`**); `1M` Radix `1.48 s` (`27.8x`) | `4,037–4,094 tok/s` C=64 (4K/16K), up to `6,133 tok/s` C=128, `32x1M` pure HBM |
+| **DeepSeek-V4.1-Flash** · 4c compact | 4x HL-225 (`TP4xEP4`) | Half-node 1M-context serving (up to `C=64`) | `1M` paged + host-RAM offload (`1.53 GiB` free HBM); `pf128_` 4K/8K idx `-33%..-43%` | `184.5 tok/s` C=1 4K (`20.1 ms/step`), `140.9 tok/s` 120K offload, `1,324 tok/s` 1M C=64 |
+| **Mistral 5** (`NemoChonk-Nano-95B`) | 1x / 2x / 4x HL-225 (`DP4` / `TP2` / `TP4` / `DP2xTP2`) | Half/quarter-node serving, HPU Pixtral vision, native RoCEv2 | `2c TP2` 64K **`4.53K tok/s`** (`13.7 s`); `4c TP4` 64K **`4.72K–7.48K tok/s`**, `256K/1M 9/9` Needle | `DP4` `C=32 1,277–1,293`; `TP2` `C=1 192.8/228.9` (`C=8 519`); `TP4` `C=1 160–163` (`64K 178.9`) |
 
-All measurements below were collected on 4x or 8x Intel Gaudi2 HL-225 (`94.97 GiB` usable HBM per card, dual-socket Intel Xeon Platinum 8375C host, SynapseAI 1.24.1) running DeepSeek-V4.1-Flash (384-expert MoE, 40 layers, 1M context, native vision tower). Unless explicitly labeled as warm cache hits, benchmarks run cold with prefix caching disabled (`n = 3` to `5`).
+All measurements below were collected on 1x–8x Intel Gaudi2 HL-225 (`94.97 GiB` usable HBM per card, dual-socket Intel Xeon Platinum 8375C host, SynapseAI 1.24.1). Unless explicitly labeled as warm cache hits, benchmarks run cold with prefix caching disabled (`n = 3` to `5`).
+
+---
+
+## What's New in V2.0 (Ranked by Impact)
+
+1. **Multi-Model V2 Foundation & Production Mistral 5 Backend**: Decoupled six model-agnostic core static archives (`0` `dsv41|engram|mistral5` symbol leaks verified by `check_layer_isolation.py --self-test`), added `--arch auto | dsv41 | mistral5`, and shipped production **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** across `1c`, `2c TP2`, `4c TP4`, `4c DP4`, and `4c DP2xTP2` with zero-Synapse host-synthesized MME templates (`555` text + `40` vision), on-HPU 30-layer Pixtral Vision, and native RoCEv2 collectives (`--comm-backend native`).
+2. **High-Throughput Cold Prefill & Beyond-64K Partial Prefix-Cache Recovery (Issue #5 / PR #6; stacked PR #8 completes P1)**: Sustains up to `35.8K tok/s` cold prefill (`1M` `25.6K tok/s` / `40.95 s`) and adds `overlap-pf256_(40L)` with Radix-over-parked routing and non-breaking `usage.prompt_cache_timing` (PR #6). Stacked PR #8 adds the permanent P1 optimizations (stack-local 8K MME Streaming Indexer, `pf128_` 4K/8K tiles, and multi-DP `CMD_PROMOTE_PARKED`).
+3. **Engram RAM Residency Protection & Low-RAM NVMe Tiered Cache (PR #3 + P1-5)**: Single-file `G2EP0001` (`264 B` fused rows, `188.83 GiB`) with `MAP_SHARED` TinyLFU + cross-rank singleflight + `io_uring` `O_DIRECT` keeps `128 GiB` RAM at `99.6%` of full-RAM decode speed; `HostTableResidency` now budgets `--prefix-cache-mb` headroom with `MADV_DONTFORK`, overlapped teardown, and `g2m_engram_keeper`.
+4. **OpenAI Compatibility, Default Sampling Alignment & 1 GiB Vision LRU (PR #4 + Community P0)**: Added unified `/v1/models` capability metadata (`Co-authored-by: Nat Tuck`), switched default omitted `temperature` from `0.0` to `1.0` (`top_p=1.0`) for both models, added `min_p` and `repeat_penalty` alias, logged effective `temp=/top_p=/min_p=` per request, and raised default host-RAM vision LRU caches to `1024 MiB` (`+0 B` HBM).
+5. **Relocatable Packaging, Docker & Hardening**: Added `/proc/self/exe/../tpc` relocatable kernel discovery, `O(N log N)` Tekken tokenizer (`32K` spaceless `<25 ms`), real kernel tmpfs `ENOSPC` dynamic LRU `FALLOC_FL_PUNCH_HOLE` retry, and leak-free `SIGTERM` draining across all `241` direct TPC kernels (`0` GCC warnings, `0` ABI mismatches).
+
+### Notable Hotfixes
+- **Default `T=0` looping & Mistral 5 env gap**: Fixed greedy repetition loops when requests omit `temperature` and fixed `make_m5_engine_cfg()` ignoring `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P`.
+- **Multi-DP consensus & `/dev/shm` NUMA safety**: Fixed `DP2xTP4` `ResumeParked` barrier deadlock (`!dp_mode` guard), multi-DP chunked-prefill save `owner_r`, `restore_last_logical_cidxs()` before `PrefillStage` upgrade, and switched `PrefixShmPool` to lazy per-slot `posix_fallocate` to preserve NUMA hugepages.
+- **Mistral 5 & vision correctness**: Fixed Tekken `is_control` `[TOOL_CALLS]/[ARGS]` detokenizer truncation, GDP `b_out == b_in` aliasing, HPU Pixtral uninitialized tail NaN (11/17 shapes), and JPEG 4:2:0/4:2:2 decoder heap OOB.
+- **Runtime races, API validation & defense-in-depth**: Fixed `ShmBoard::bcast_i32[0]` `T>0` overwrite race, malformed `messages`/`role` and 64-bit overflow returning HTTP `400` (not `500`), Pydantic Draft-07 `allOf`/`$ref` handling, `last_verify_has_sparse_` TP4 guard, and `{6,8,12}` `n_slots` alignment.
 
 ---
 
@@ -102,6 +120,8 @@ In addition to `DeepSeek-V4.1-Flash`, the same `g2m_server` binary ships a full 
 | **`4c DP2×TP2`** | 4× HL-225 (`--profile throughput`, `512K`) | `512K`, `21.3 GiB` free (`cp=36.6 MiB`) | Dual `TP2` replicas (`max_slots=16`) | Auto-selected for `512K` throughput | `C=8 546.1–571.8 tok/s` E2E |
 
 > **On-HPU Pixtral Vision**: `4/4` FP32 parity (`cos 0.979–0.995`, `0` NaN across PNG/JPEG 4:2:0/4:2:2), `120.5 ms` smoke TTFT, and `1024 MiB` host-RAM SHA-256 embedding LRU (`+0 B` extra HBM).
+>
+> **Benchmark note**: The `2c TP2` `C=1` figures (`192.8/228.9 tok/s` @ `mt=128, MTP=2.66, ITL P50=13.89 ms`; `173.4/187.4 tok/s` @ `mt=256, MTP=2.80`) come from the short-prompt speed suite, whereas the `4c TP4` `C=1` range (`160.1–162.6 tok/s`) is the multi-domain Wave P5 mean (`64K` long-context decode reaches `178.9 tok/s`).
 
 ---
 
@@ -263,11 +283,11 @@ python3 tools/extract_mistral5_vision.py \
   --shm-dir /dev/shm/g2m/vision
 
 # 3. Launch 4-card Mistral 5 (`--arch auto` also detects Mistral 5 from G2EW0001 / tekken.json)
+#    All 555 text + 40 Pixtral vision MME templates are synthesized natively on host (zero Synapse capture needed).
 ./build/g2m_server \
   --arch mistral5 --modules 0,1,2,3 \
   --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview \
   --weights /dev/shm/g2m/mistral5_nano.g2w \
-  --mme-desc ./mme_descs_m5 \
   --port 8082 --max-seq-len 131072 --prefix-cache-mb 16384 \
   --vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin
 ```
@@ -302,7 +322,6 @@ Then append the flags matching your available host RAM to any launch preset abov
 | **64 GiB NVMe** (full-cold `O_DIRECT`) | **`125.8`** (`92.4%`) / **`1,305.7 tok/s`** | `1.88K` → — → **`32.2K`** (`101.4%`) | — | `0` I/O errors, `0` timeouts |
 
 > *In the 8-card HTTP E2E run, `10.8K tok/s` used only `62.6K` warmup tokens before feeding a brand-new unseen `32K` prompt; in CPU-only `bench_engram_io` after a `6M`-token warmup (`8` ranks `SP8`, `O_DIRECT`), unseen `32K` reached `40.7K tok/s` (`41.93 MiB` disk read). Cross-rank singleflight eliminates `4×` duplicate TP4 NVMe reads (`1.00×` actual I/O). `/health` and `/metrics` expose `resident_ratio`, `other_claim_bytes`, `headroom_insufficient`, cache hit rate, `sf_coalesced`, and `io_uring` counters. See [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md) for the full methodology and breakdown.
-
 
 ### OpenAI-Compatible API Examples & Sampling Defaults
 
@@ -378,7 +397,7 @@ On the operations side, `/health` and Prometheus `/metrics` report per-rank HBM,
 
 ### Model-Agnostic Foundation and Adding New Models
 
-Although `DeepSeek-V4.1-Flash` is the flagship production backend, GaudiRun V2 is built as a reusable multi-model Gaudi2 inference foundation. Its six core static libraries (`libg2m_runtime.a`, `libg2m_ops.a`, `libg2m_serving.a`, `libg2m_vision.a`, `libg2m_text.a`, and `libg2m_server_frontend.a`) are verified by `tools/check_layer_isolation.py` to contain `0` model-specific symbols (`dsv41`, `engram`, or `mistral5`). In addition to `DeepSeek-V4.1-Flash` (`--arch dsv41`), the unified `g2m_server` binary ships a production **`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview`** backend (`--arch mistral5`) supporting `TP4` / `DP4` / `DP2xTP2` serving, on-HPU Pixtral Vision, and `256K` Needle (`3/3` at `64K` & `256K`). `/v1/models` exposes Olla/Nest-compatible capability metadata (`max_model_len`, `default_max_tokens`, `supports_vision`, `input_modalities`, `output_modalities`, `supports_prompt_caching`, `supports_function_calling`, `supports_reasoning`, `thinking_levels`, `supports_speculative_decoding`, and sampling defaults). Any new MoE or dense model can plug in by implementing [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) and its layer execution plans, inheriting the rest of the stack out of the box:
+Although `DeepSeek-V4.1-Flash` is the flagship production backend, GaudiRun V2 is built as a reusable multi-model Gaudi2 inference foundation. Its six core static libraries (`libg2m_runtime.a`, `libg2m_ops.a`, `libg2m_serving.a`, `libg2m_vision.a`, `libg2m_text.a`, and `libg2m_server_frontend.a`) are verified by `tools/check_layer_isolation.py` to contain `0` model-specific symbols (`dsv41`, `engram`, or `mistral5`). In addition to `DeepSeek-V4.1-Flash` (`--arch dsv41`), the unified `g2m_server` binary ships a production **`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview`** backend (`--arch mistral5`) supporting `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2xTP2` serving, native host-synthesized MME templates (zero Synapse capture), on-HPU Pixtral Vision, native RoCEv2 collectives, and `64K` / `256K` / `1M` Needle (`9/9`). `/v1/models` exposes Olla/Nest-compatible capability metadata (`max_model_len`, `default_max_tokens`, `supports_vision`, `input_modalities`, `output_modalities`, `supports_prompt_caching`, `supports_function_calling`, `supports_reasoning`, `thinking_levels`, `supports_speculative_decoding`, and sampling defaults). Any new MoE or dense model can plug in by implementing [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) and its layer execution plans, inheriting the rest of the stack out of the box:
 
 - Direct-SCAL static command buffers and 4-card / 8-card multi-card collectives.
 - Paged KV pool, host-RAM offload, and in-RAM plus persistent NVMe prefix caching.
