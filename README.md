@@ -19,6 +19,7 @@ Standalone multi-model C++20 inference engine for **DeepSeek-V4.1-Flash** & **Mi
   <a href="#host-cpu-image-and-video-understanding">Vision &amp; Video</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture-and-design-choices">Architecture</a> ·
+  <a href="#whats-new-in-v20-ranked-by-impact">What's New</a> ·
   <a href="#acknowledgements-and-license">Acknowledgements</a> ·
   <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">Demo Video</a>
 </p>
@@ -39,22 +40,6 @@ Measured across two production model families from one server binary:
 | **Mistral 5** (`NemoChonk-Nano-95B`) | 1x / 2x / 4x HL-225 (`DP4` / `TP2` / `TP4` / `DP2xTP2`) | Half/quarter-node serving, HPU Pixtral vision, native RoCEv2 | `2c TP2` 64K **`4.53K tok/s`** (`13.7 s`); `4c TP4` 64K **`4.72K–7.48K tok/s`**, `256K/1M 9/9` Needle | `DP4` `C=32 1,277–1,293`; `TP2` `C=1 192.8/228.9` (`C=8 519`); `TP4` `C=1 160–163` (`64K 178.9`) |
 
 All measurements below were collected on 1x–8x Intel Gaudi2 HL-225 (`94.97 GiB` usable HBM per card, dual-socket Intel Xeon Platinum 8375C host, SynapseAI 1.24.1). Unless explicitly labeled as warm cache hits, benchmarks run cold with prefix caching disabled (`n = 3` to `5`).
-
----
-
-## What's New in V2.0 (Ranked by Impact)
-
-1. **Multi-Model V2 Foundation & Production Mistral 5 Backend**: Decoupled six model-agnostic core static archives (`0` `dsv41|engram|mistral5` symbol leaks verified by `check_layer_isolation.py --self-test`), added `--arch auto | dsv41 | mistral5`, and shipped production **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** across `1c`, `2c TP2`, `4c TP4`, `4c DP4`, and `4c DP2xTP2` with zero-Synapse host-synthesized MME templates (`555` text + `40` vision), on-HPU 30-layer Pixtral Vision, and native RoCEv2 collectives (`--comm-backend native`).
-2. **High-Throughput Cold Prefill & Beyond-64K Partial Prefix-Cache Recovery (Issue #5 / PR #6; stacked PR #8 completes P1)**: Sustains up to `35.8K tok/s` cold prefill (`1M` `25.6K tok/s` / `40.95 s`) and adds `overlap-pf256_(40L)` with Radix-over-parked routing and non-breaking `usage.prompt_cache_timing` (PR #6). Stacked PR #8 adds the permanent P1 optimizations (stack-local 8K MME Streaming Indexer, `pf128_` 4K/8K tiles, and multi-DP `CMD_PROMOTE_PARKED`).
-3. **Engram RAM Residency Protection & Low-RAM NVMe Tiered Cache (PR #3 + P1-5)**: Single-file `G2EP0001` (`264 B` fused rows, `188.83 GiB`) with `MAP_SHARED` TinyLFU + cross-rank singleflight + `io_uring` `O_DIRECT` keeps `128 GiB` RAM at `99.6%` of full-RAM decode speed; `HostTableResidency` now budgets `--prefix-cache-mb` headroom with `MADV_DONTFORK`, overlapped teardown, and `g2m_engram_keeper`.
-4. **OpenAI Compatibility, Default Sampling Alignment & 1 GiB Vision LRU (PR #4 + Community P0)**: Added unified `/v1/models` capability metadata (`Co-authored-by: Nat Tuck`), switched default omitted `temperature` from `0.0` to `1.0` (`top_p=1.0`) for both models, added `min_p` and `repeat_penalty` alias, logged effective `temp=/top_p=/min_p=` per request, and raised default host-RAM vision LRU caches to `1024 MiB` (`+0 B` HBM).
-5. **Relocatable Packaging, Docker & Hardening**: Added `/proc/self/exe/../tpc` relocatable kernel discovery, `O(N log N)` Tekken tokenizer (`32K` spaceless `<25 ms`), real kernel tmpfs `ENOSPC` dynamic LRU `FALLOC_FL_PUNCH_HOLE` retry, and leak-free `SIGTERM` draining across all `241` direct TPC kernels (`0` GCC warnings, `0` ABI mismatches).
-
-### Notable Hotfixes
-- **Default `T=0` looping & Mistral 5 env gap**: Fixed greedy repetition loops when requests omit `temperature` and fixed `make_m5_engine_cfg()` ignoring `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P`.
-- **Multi-DP consensus & `/dev/shm` NUMA safety**: Fixed `DP2xTP4` `ResumeParked` barrier deadlock (`!dp_mode` guard), multi-DP chunked-prefill save `owner_r`, `restore_last_logical_cidxs()` before `PrefillStage` upgrade, and switched `PrefixShmPool` to lazy per-slot `posix_fallocate` to preserve NUMA hugepages.
-- **Mistral 5 & vision correctness**: Fixed Tekken `is_control` `[TOOL_CALLS]/[ARGS]` detokenizer truncation, GDP `b_out == b_in` aliasing, HPU Pixtral uninitialized tail NaN (11/17 shapes), and JPEG 4:2:0/4:2:2 decoder heap OOB.
-- **Runtime races, API validation & defense-in-depth**: Fixed `ShmBoard::bcast_i32[0]` `T>0` overwrite race, malformed `messages`/`role` and 64-bit overflow returning HTTP `400` (not `500`), Pydantic Draft-07 `allOf`/`$ref` handling, `last_verify_has_sparse_` TP4 guard, and `{6,8,12}` `n_slots` alignment.
 
 ---
 
@@ -405,6 +390,22 @@ Although `DeepSeek-V4.1-Flash` is the flagship production backend, GaudiRun V2 i
 - OpenAI HTTP/SSE gateway, host-CPU multimodal vision and video sidecar, Prometheus `/metrics`, and graceful teardown.
 
 See [`docs/architecture.md`](docs/architecture.md) for the step-by-step guide to onboarding new models such as Qwen3 / Qwen-MoE, GLM, and DeepSeek-V5, and see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) for contribution and security policies.
+
+---
+
+## What's New in V2.0 (Ranked by Impact)
+
+1. **Multi-Model V2 Foundation & Production Mistral 5 Backend**: Decoupled six model-agnostic core static archives (`0` `dsv41|engram|mistral5` symbol leaks verified by `check_layer_isolation.py --self-test`), added `--arch auto | dsv41 | mistral5`, and shipped production **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** across `1c`, `2c TP2`, `4c TP4`, `4c DP4`, and `4c DP2xTP2` with zero-Synapse host-synthesized MME templates (`555` text + `40` vision), on-HPU 30-layer Pixtral Vision, and native RoCEv2 collectives (`--comm-backend native`).
+2. **High-Throughput Cold Prefill & Beyond-64K Partial Prefix-Cache Recovery (Issue #5 / PR #6; stacked PR #8 completes P1)**: Sustains up to `35.8K tok/s` cold prefill (`1M` `25.6K tok/s` / `40.95 s`) and adds `overlap-pf256_(40L)` with Radix-over-parked routing and non-breaking `usage.prompt_cache_timing` (PR #6). Stacked PR #8 adds the permanent P1 optimizations (stack-local 8K MME Streaming Indexer, `pf128_` 4K/8K tiles, and multi-DP `CMD_PROMOTE_PARKED`).
+3. **Engram RAM Residency Protection & Low-RAM NVMe Tiered Cache (PR #3 + P1-5)**: Single-file `G2EP0001` (`264 B` fused rows, `188.83 GiB`) with `MAP_SHARED` TinyLFU + cross-rank singleflight + `io_uring` `O_DIRECT` keeps `128 GiB` RAM at `99.6%` of full-RAM decode speed; `HostTableResidency` now budgets `--prefix-cache-mb` headroom with `MADV_DONTFORK`, overlapped teardown, and `g2m_engram_keeper`.
+4. **OpenAI Compatibility, Default Sampling Alignment & 1 GiB Vision LRU (PR #4 + Community P0)**: Added unified `/v1/models` capability metadata (`Co-authored-by: Nat Tuck`), switched default omitted `temperature` from `0.0` to `1.0` (`top_p=1.0`) for both models, added `min_p` and `repeat_penalty` alias, logged effective `temp=/top_p=/min_p=` per request, and raised default host-RAM vision LRU caches to `1024 MiB` (`+0 B` HBM).
+5. **Relocatable Packaging, Docker & Hardening**: Added `/proc/self/exe/../tpc` relocatable kernel discovery, `O(N log N)` Tekken tokenizer (`32K` spaceless `<25 ms`), real kernel tmpfs `ENOSPC` dynamic LRU `FALLOC_FL_PUNCH_HOLE` retry, and leak-free `SIGTERM` draining across all `241` direct TPC kernels (`0` GCC warnings, `0` ABI mismatches).
+
+### Notable Hotfixes
+- **Default `T=0` looping & Mistral 5 env gap**: Fixed greedy repetition loops when requests omit `temperature` and fixed `make_m5_engine_cfg()` ignoring `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P`.
+- **Multi-DP consensus & `/dev/shm` NUMA safety**: Fixed `DP2xTP4` `ResumeParked` barrier deadlock (`!dp_mode` guard), multi-DP chunked-prefill save `owner_r`, `restore_last_logical_cidxs()` before `PrefillStage` upgrade, and switched `PrefixShmPool` to lazy per-slot `posix_fallocate` to preserve NUMA hugepages.
+- **Mistral 5 & vision correctness**: Fixed Tekken `is_control` `[TOOL_CALLS]/[ARGS]` detokenizer truncation, GDP `b_out == b_in` aliasing, HPU Pixtral uninitialized tail NaN (11/17 shapes), and JPEG 4:2:0/4:2:2 decoder heap OOB.
+- **Runtime races, API validation & defense-in-depth**: Fixed `ShmBoard::bcast_i32[0]` `T>0` overwrite race, malformed `messages`/`role` and 64-bit overflow returning HTTP `400` (not `500`), Pydantic Draft-07 `allOf`/`$ref` handling, `last_verify_has_sparse_` TP4 guard, and `{6,8,12}` `n_slots` alignment.
 
 ---
 

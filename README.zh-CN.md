@@ -19,6 +19,7 @@
   <a href="#宿主机-cpu-图像与视频理解">图像与视频理解</a> ·
   <a href="#快速上手与工况预设">快速上手</a> ·
   <a href="#架构与路线选择">架构与路线</a> ·
+  <a href="#v20-相对旧版本主要更新按重要性排序">V2.0 更新</a> ·
   <a href="#致谢与开源许可">致谢与许可</a> ·
   <a href="https://www.bilibili.com/video/BV1yJULzsE8J/">B 站实机演示</a>
 </p>
@@ -39,22 +40,6 @@
 | **`Mistral 5`**（`NemoChonk-Nano-95B`） | 1/2/4 卡多拓扑（`DP4`/`TP2`/`TP4`/`DP2×TP2`）、HPU 视觉 | `2c TP2` 64K **`4.53K tok/s`**（`13.7 秒`）；`4c TP4` 64K **`4.72K~7.48K tok/s`**、`256K/1M 9/9` | `DP4` `C=32 1,277~1,293`；`TP2` `C=1 192.8/228.9`（`C=8 519`）；`TP4` `C=1 160~163`（`64K 178.9`） | [预设四](#预设四mistral-5nemochonk-nano-95b-a7b-preview1c2c-tp24c-tp4dp4dp2tp2--hpu-原生视觉) |
 
 > **测试环境与口径**：下文数据均在 1 卡–8 卡 Intel Gaudi2 HL-225（单卡可用 HBM2e `94.97 GiB`，SynapseAI 1.24.1）搭配双路 Xeon Platinum 8375C（64 物理核，AVX-512）与本地 NVMe 盘的实机上测得。除非明确标出缓存命中，所有解码和预填结果均为无前缀缓存冷测。
-
----
-
-## V2.0 相对旧版本主要更新（按重要性排序）
-
-1. **G2M-V2 多模型统一底座与 Mistral 5 生产后端**：完成六个模型无关核心静态库解耦（经 `check_layer_isolation.py --self-test` 校验 `0` 个 `dsv41|engram|mistral5` 符号泄漏），新增 `--arch auto | dsv41 | mistral5` 统一入口；正式内置 **`Mistral 5`（`NemoChonk-Nano-95B-A7B-Preview`）** 后端，支持 `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2×TP2` 全拓扑、**纯主机原生合成 MME 模板（555 文本 + 40 视觉，零 Synapse 捕获）**、HPU 原生 30 层 Pixtral 视觉塔与 `--comm-backend native` 原生 RoCEv2 集合通信。
-2. **极速冷预填与超 64K 部分前缀缓存恢复（Issue #5 / PR #6；栈式 PR #8 补齐 P1）**：冷预填最高达 `35.8K tok/s`（`1M` `25.6K tok/s` / `40.95 秒`），并引入 `overlap-pf256_(40L)`、Radix 优先于多 DP Parked 调度与非破坏 `usage.prompt_cache_timing`（PR #6）。栈式 PR #8 进一步落地 P1 永久优化（栈局部 8K MME Streaming Indexer、`pf128_` 4K/8K tile 与多 DP `CMD_PROMOTE_PARKED`）。
-3. **Engram RAM 防退化驻留与小内存 NVMe 分级缓存（PR #3 + P1-5）**：提供单文件 `G2EP0001`（264B 融合行，`188.83 GiB`）+ `MAP_SHARED` TinyLFU + 跨卡 singleflight + `io_uring` `O_DIRECT`，`128 GiB` 内存档即达满内存解码 `99.6%`；`HostTableResidency` 自动计入 `--prefix-cache-mb` 余量并配合 `MADV_DONTFORK`、异步重叠停机与 `g2m_engram_keeper`。
-4. **OpenAI 协议兼容性、默认采样对齐与 1 GiB 视觉缓存（PR #4 + 社区 P0）**：统一 `/v1/models` 能力元数据（`Co-authored-by: Nat Tuck`）；双模型默认省略 `temperature` 上调为 `1.0`（`top_p=1.0`），补齐 `min_p`、`repeat_penalty` 别名与 `[req #...]` `temp=/top_p=/min_p=` 日志；CPU 侧车与 HPU Pixtral 视觉默认 LRU 均扩容至 `1024 MiB`（纯宿主机内存，`+0 B HBM`）。
-5. **可重定位发行包、Docker 与稳定性加固**：新增 `/proc/self/exe/../tpc` 相对路径内核自动发现、`O(N log N)` Tekken 分词器（`32K` 无空格 `<25 ms`）、真实 256 MiB tmpfs `ENOSPC` 动态 LRU `FALLOC_FL_PUNCH_HOLE` 重试及全链路零泄漏 `SIGTERM` 退出（`241/241` 直接 TPC 内核、`0` GCC 警告、`0` ABI 失配）。
-
-### 重要修复（Hotfixes）
-- **默认 `T=0` 死循环与 Mistral 5 漏读 env**：修复省略 `temperature` 时 DeepSeek-V4.1 纯贪心死循环及 `make_m5_engine_cfg()` 忽略 `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P` 的漏洞。
-- **多 DP 共识死锁与 `/dev/shm` NUMA 大页保护**：修复 `DP2×TP4` `ResumeParked` 屏障死锁（`!dp_mode` 守卫）、多 DP 分块预填中间保存 `owner_r`、`PrefillStage` 升级前 `restore_last_logical_cidxs()`，并将 `PrefixShmPool` 改为按槽位惰性 `posix_fallocate` 以保护 NUMA 大页。
-- **Mistral 5 与多模态正确性**：修复 Tekken `is_control` `[TOOL_CALLS]/[ARGS]` 解码截断、GDP `b_out == b_in` 别名冲突、HPU Pixtral 11/17 分辨率尾块 NaN 以及 JPEG 4:2:0/4:2:2 解码堆越界。
-- **运行期竞态、参数校验与防御加固**：修复 `ShmBoard::bcast_i32[0]` `T>0` 覆盖竞态、畸形 `messages`/`role` 与 64 位整数溢出返回 HTTP `400`（零 `500`）、Pydantic Draft-07 `allOf`/`$ref` 解析、TP4 `last_verify_has_sparse_` 守卫及 `{6,8,12}` `n_slots` 对齐。
 
 ---
 
@@ -421,6 +406,22 @@ GaudiRun 在顶层做了两条路线选择。一是绕开动态图编译器，�
 - OpenAI HTTP/SSE 网关、宿主机 CPU 多模态图像与视频侧车、Prometheus `/metrics` 遥测与优雅停机释放。
 
 面向 Qwen3 / Qwen-MoE、GLM、DeepSeek-V5 等新模型的分步接入指南见 [`docs/architecture.md`](docs/architecture.md)。
+
+---
+
+## V2.0 相对旧版本主要更新（按重要性排序）
+
+1. **G2M-V2 多模型统一底座与 Mistral 5 生产后端**：完成六个模型无关核心静态库解耦（经 `check_layer_isolation.py --self-test` 校验 `0` 个 `dsv41|engram|mistral5` 符号泄漏），新增 `--arch auto | dsv41 | mistral5` 统一入口；正式内置 **`Mistral 5`（`NemoChonk-Nano-95B-A7B-Preview`）** 后端，支持 `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2×TP2` 全拓扑、**纯主机原生合成 MME 模板（555 文本 + 40 视觉，零 Synapse 捕获）**、HPU 原生 30 层 Pixtral 视觉塔与 `--comm-backend native` 原生 RoCEv2 集合通信。
+2. **极速冷预填与超 64K 部分前缀缓存恢复（Issue #5 / PR #6；栈式 PR #8 补齐 P1）**：冷预填最高达 `35.8K tok/s`（`1M` `25.6K tok/s` / `40.95 秒`），并引入 `overlap-pf256_(40L)`、Radix 优先于多 DP Parked 调度与非破坏 `usage.prompt_cache_timing`（PR #6）。栈式 PR #8 进一步落地 P1 永久优化（栈局部 8K MME Streaming Indexer、`pf128_` 4K/8K tile 与多 DP `CMD_PROMOTE_PARKED`）。
+3. **Engram RAM 防退化驻留与小内存 NVMe 分级缓存（PR #3 + P1-5）**：提供单文件 `G2EP0001`（264B 融合行，`188.83 GiB`）+ `MAP_SHARED` TinyLFU + 跨卡 singleflight + `io_uring` `O_DIRECT`，`128 GiB` 内存档即达满内存解码 `99.6%`；`HostTableResidency` 自动计入 `--prefix-cache-mb` 余量并配合 `MADV_DONTFORK`、异步重叠停机与 `g2m_engram_keeper`。
+4. **OpenAI 协议兼容性、默认采样对齐与 1 GiB 视觉缓存（PR #4 + 社区 P0）**：统一 `/v1/models` 能力元数据（`Co-authored-by: Nat Tuck`）；双模型默认省略 `temperature` 上调为 `1.0`（`top_p=1.0`），补齐 `min_p`、`repeat_penalty` 别名与 `[req #...]` `temp=/top_p=/min_p=` 日志；CPU 侧车与 HPU Pixtral 视觉默认 LRU 均扩容至 `1024 MiB`（纯宿主机内存，`+0 B HBM`）。
+5. **可重定位发行包、Docker 与稳定性加固**：新增 `/proc/self/exe/../tpc` 相对路径内核自动发现、`O(N log N)` Tekken 分词器（`32K` 无空格 `<25 ms`）、真实 256 MiB tmpfs `ENOSPC` 动态 LRU `FALLOC_FL_PUNCH_HOLE` 重试及全链路零泄漏 `SIGTERM` 退出（`241/241` 直接 TPC 内核、`0` GCC 警告、`0` ABI 失配）。
+
+### 重要修复（Hotfixes）
+- **默认 `T=0` 死循环与 Mistral 5 漏读 env**：修复省略 `temperature` 时 DeepSeek-V4.1 纯贪心死循环及 `make_m5_engine_cfg()` 忽略 `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P` 的漏洞。
+- **多 DP 共识死锁与 `/dev/shm` NUMA 大页保护**：修复 `DP2×TP4` `ResumeParked` 屏障死锁（`!dp_mode` 守卫）、多 DP 分块预填中间保存 `owner_r`、`PrefillStage` 升级前 `restore_last_logical_cidxs()`，并将 `PrefixShmPool` 改为按槽位惰性 `posix_fallocate` 以保护 NUMA 大页。
+- **Mistral 5 与多模态正确性**：修复 Tekken `is_control` `[TOOL_CALLS]/[ARGS]` 解码截断、GDP `b_out == b_in` 别名冲突、HPU Pixtral 11/17 分辨率尾块 NaN 以及 JPEG 4:2:0/4:2:2 解码堆越界。
+- **运行期竞态、参数校验与防御加固**：修复 `ShmBoard::bcast_i32[0]` `T>0` 覆盖竞态、畸形 `messages`/`role` 与 64 位整数溢出返回 HTTP `400`（零 `500`）、Pydantic Draft-07 `allOf`/`$ref` 解析、TP4 `last_verify_has_sparse_` 守卫及 `{6,8,12}` `n_slots` 对齐。
 
 ---
 
