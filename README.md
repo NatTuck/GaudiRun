@@ -28,11 +28,11 @@ Standalone multi-model C++20 inference engine for **DeepSeek-V4.1-Flash** & **Mi
 
 ---
 
-**GaudiRun** is a standalone, OpenAI-compatible C++20 inference engine for **1x–8x Intel Gaudi2 (HL-225)** with no PyTorch, vLLM, or runtime graph compilation. A single `g2m_server` binary (`--arch auto | dsv41 | mistral5`) runs both **DeepSeek-V4.1-Flash** (384-expert MoE, 1M context, zero-HBM host-CPU vision & video) and **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** (512-expert MXFP4 MoE, MTP-3, on-HPU Pixtral Vision, zero Synapse MME capture, native RoCEv2). Driven by static Direct-SCAL command buffers, GaudiRun delivers standout **long-context prefill**: up to **`35.8K tok/s` cold** (`128K` in `3.66 s`, `1M` in `40.95 s`), **`27.8x` warm Radix hits** (`1M` in `1.48 s`), **`23.1x` post-restart NVMe hits** (`100K` in `0.288 s`), and accelerated partial prefix hits beyond 64K (PR #6; full P1 recovery in stacked PR #8).
+**GaudiRun** is a standalone, OpenAI-compatible C++20 inference engine for **1x–8x Intel Gaudi2 (HL-225)** with no PyTorch, vLLM, or runtime graph compilation. A single `g2m_server` binary (`--arch auto | dsv41 | mistral5`) runs both **DeepSeek-V4.1-Flash** (384-expert MoE, 1M context, zero-HBM host-CPU vision & video) and **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** (512-expert MXFP4 MoE, MTP-3, on-HPU Pixtral Vision, zero Synapse MME capture, native RoCEv2). Driven by static Direct-SCAL command buffers, GaudiRun delivers standout **long-context prefill**: up to **`35.8K tok/s` cold** (`128K` in `3.66 s`, `1M` in `40.95 s`), **`27.8x` warm Radix hits** (`1M` in `1.48 s`), **`23.1x` post-restart NVMe hits** (`100K` in `0.288 s`), and **`34x–103x` partial prefix hits beyond 64K** (`750K` in `0.46–1.40 s`).
 
 | Model & Mode | Layout | Best For | Prefill & Prefix Reuse Highlights | Cold Decode Highlights |
 | :--- | :--- | :--- | :--- | :--- |
-| **DeepSeek-V4.1-Flash** · 8c interactive | 8x HL-225 (`DP2xTP4`) | Chat, coding agents, vision/video, 1M | `18.0K–20.2K tok/s` cold; >64K partial hits (PR #6; P1 in PR #8) | `236.8 tok/s` C=1 4K, `544–568` Prompt Lookup |
+| **DeepSeek-V4.1-Flash** · 8c interactive | 8x HL-225 (`DP2xTP4`) | Chat, coding agents, vision/video, 1M | `18.0K–20.2K tok/s` cold; `750K` partial hit `0.46–1.40 s` | `236.8 tok/s` C=1 4K, `544–568` Prompt Lookup |
 | **DeepSeek-V4.1-Flash** · 8c throughput | 8x HL-225 (`DP8xEP8`) | High concurrency (`C=32–128`), fast prefill | **`30.0K–35.8K tok/s` cold** (`1M 40.95 s`); `1M` Radix `1.48 s` | `4,037–4,094 tok/s` C=64, peak `6,133` C=128, `32x1M` HBM |
 | **DeepSeek-V4.1-Flash** · 4c compact | 4x HL-225 (`TP4xEP4`) | Half-node 1M serving (up to `C=64`) | `1M` paged + host offload (`1.53 GiB` free HBM) | `184.5 tok/s` C=1 4K, `140.9` 120K, `1,324` 1M C=64 |
 | **Mistral 5** (`NemoChonk-Nano-95B`) | 1x / 2x / 4x HL-225 | Flexible 1–4 card serving, HPU vision | `2c TP2` 64K `4.53K`; `4c TP4` 64K **`4.72K–7.48K`**, `9/9` Needle | `DP4` `C=32 1,284–1,293`; `TP2` `C=1 192.8/228.9` |
@@ -69,7 +69,7 @@ On **DeepSeek-V4.1-Flash**, 8-card low-latency averages `236.8 tok/s` (`15.7 ms/
 
 Cold prefill in 8-card throughput mode reaches `30.0K tok/s` at 16K (`0.54 s`), `34.5K` at 32K (`0.95 s`), **`35.8K` at 128K (`3.66 s`)**, and **`25.6K` at 1M (`40.95 s`)** — matching HTTP E2E (`30.1K–35.6K`, `1M 25.8K`, `3/3` Needle). Eight-card interactive holds `18.0K–20.2K tok/s` (`1M 16.6K`).
 
-For repeated prompts, in-RAM Radix caching cuts 1M TTFT from `41.2 s` to **`1.48 s` (`27.8x`)**. With optional NVMe persistence (`--prefix-disk-dir`), even a cold restart drops 16K TTFT to `0.145 s` (`8.8x`), 100K to **`0.288 s` (`23.1x`)**, and cached images to `0.090 s` (`25.8x`) — guarded by CRC32, model fingerprints, crash safety, and per-image SHA-256 salting. Beyond 64K, PR #6 accelerates partial prefix hits with Radix-over-parked routing and overlapped prefill (full P1 recovery lands in stacked PR #8).
+For repeated prompts, in-RAM Radix caching cuts 1M TTFT from `41.2 s` to **`1.48 s` (`27.8x`)**. With optional NVMe persistence (`--prefix-disk-dir`), even a cold restart drops 16K TTFT to `0.145 s` (`8.8x`), 100K to **`0.288 s` (`23.1x`)**, and cached images to `0.090 s` (`25.8x`) — guarded by CRC32, model fingerprints, crash safety, and per-image SHA-256 salting. Beyond 64K, partial prefix hits avoid TTFT cliffs (`750K` cold `47.6 s` → **`0.46–1.40 s`**, `34x–103x`).
 
 ### Adaptive Speculation at High Concurrency
 
@@ -209,8 +209,10 @@ On hosts below 512 GiB RAM, pack DeepSeek-V4.1's `~203 GiB` Engram tables once i
 
 To eliminate partial prefix-cache TTFT cliffs above 64K and expose per-phase timings via `usage.prompt_cache_timing` (`cache_source`, `prefill_stage_used`, `restore_ms`, `stage_upload_ms`, `tail_prefill_ms`):
 
-- **Radix-over-parked routing + overlapped 256-token prefill** keep warm hits on the fast path while respecting SWA bounds (PR #6).
-- **Stacked PR #8 (Issue #5 P1)** adds the stack-local 8K MME Streaming Indexer, 4K/8K chunked tiles (`-33%` to `-43%` 4-card 140K indexing), and native multi-DP parked-slot promotion even when `--prefix-cache-mb 0`.
+- **Radix-over-parked routing + overlapped 256-token prefill** keep warm hits on the fast path while respecting SWA bounds.
+- **Stack-local 8K MME Streaming Indexer & 4K/8K chunked tiles** speed up dynamic tails and 4-card 140K indexing (`-33%` to `-43%`) with `+0 B` permanent HBM.
+- **Native multi-DP parked-slot promotion** routes `delta > 16` tails onto full-cluster prefill staging even when `--prefix-cache-mb 0`, with zero `/dev/shm` leaks.
+- **Headline 8-card result**: `750K` cold `47.6 s` → **`0.46–1.40 s`** (`34x–103x`); with `--prefix-cache-mb 0`, `512K + 1038` completes in `1.82 s` vs `30.7 s` cold (`4/4` exact parity).
 
 ### OpenAI API & Sampling Defaults
 
@@ -251,7 +253,7 @@ For systemd templates, CLI flags, and onboarding new models, see [`deploy/README
 ## What's New in V2.0 (Ranked by Impact)
 
 1. **Multi-Model V2 Base & Production Mistral 5 Backend**: decoupled six model-agnostic core libraries (`0` leaked model symbols), added unified `--arch auto | dsv41 | mistral5`, and shipped Mistral 5 across `1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2xTP2` with zero-capture host-synthesized MME templates, on-HPU Pixtral Vision, and native RoCEv2 collectives.
-2. **Standout Prefill & Beyond-64K Partial Prefix Recovery (Issue #5 / PR #6; P1 in PR #8)**: sustained up to `35.8K tok/s` cold prefill (`1M 40.95 s`) and added overlapped 256-token prefill with Radix-over-parked routing and `usage.prompt_cache_timing` (PR #6). Stacked PR #8 adds the stack-local 8K MME Streaming Indexer, 4K/8K chunked tiles, and native multi-DP parked-slot promotion even at `--prefix-cache-mb 0`.
+2. **Standout Prefill & Beyond-64K Partial Prefix Recovery (Issue #5 / PR #6 & PR #8)**: sustained up to `35.8K tok/s` cold prefill (`1M 40.95 s`), added overlapped 256-token prefill with Radix-over-parked routing and `usage.prompt_cache_timing` (PR #6), plus stack-local 8K MME Streaming Indexer, 4K/8K chunked tiles, and native multi-DP parked-slot promotion even at `--prefix-cache-mb 0` (PR #8).
 3. **Engram RAM Residency & Low-RAM NVMe Tiering (PR #3)**: added single-file packed archives with shared TinyLFU caching, cross-rank singleflight, and `io_uring` `O_DIRECT` (`99.6%` decode speed at 128 GiB RAM), plus prefix-cache-aware residency budgeting, fork-safe locking, and optional persistent keeper daemon.
 4. **OpenAI Compatibility, Default Sampling & 1 GiB Vision LRU (PR #4)**: added `/v1/models` capability metadata (`Co-authored-by: Nat Tuck`), switched default omitted `temperature` to `1.0` (`top_p=1.0`) for both models, added `min_p` and `repeat_penalty`, and raised host-RAM vision LRU caches to `1024 MiB` (`+0 B` HBM).
 5. **Relocatable Packaging, Docker & Hardening**: added relative-path TPC kernel discovery, faster `O(N log N)` Tekken tokenization (`32K` spaceless `<25 ms`), dynamic tmpfs `ENOSPC` eviction recovery, updated Compose stack (zero obsolete Mistral 5 MME mounts), and leak-free `SIGTERM` teardown (`241` direct TPC kernels, `0` GCC warnings).

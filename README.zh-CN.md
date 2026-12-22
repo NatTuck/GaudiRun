@@ -28,11 +28,11 @@
 
 ---
 
-**GaudiRun** 是面向 **1 卡–8 卡 Intel Gaudi2（HL-225）** 的多模型独立 C++20 推理引擎，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。单个 `g2m_server` 二进制（`--arch auto | dsv41 | mistral5`）同时内置 **DeepSeek-V4.1-Flash**（384 专家 MoE、1M 上下文、零显存宿主机 CPU 视觉与视频）与 **Mistral 5（`NemoChonk-Nano-95B-A7B-Preview`）**（512 专家 MXFP4 MoE、MTP-3、HPU 原生 Pixtral 视觉、零 Synapse MME 捕获与原生 RoCEv2）。依托预构建静态 Direct-SCAL 命令流，GaudiRun 在**长文 Prefill** 上尤为突出：冷预填最高达 **`35.8K tok/s`**（`128K 3.66 秒`、`1M 40.95 秒`），内存 Radix 命中 **`1M 1.48 秒`（`27.8 倍`）**，重启后 NVMe 命中 **`100K 0.288 秒`（`23.1 倍`）**，以及超 64K 部分前缀命中加速（PR #6；完整 P1 优化见栈式 PR #8）。
+**GaudiRun** 是面向 **1 卡–8 卡 Intel Gaudi2（HL-225）** 的多模型独立 C++20 推理引擎，兼容 OpenAI 协议，不依赖 PyTorch、vLLM 或运行时图编译。单个 `g2m_server` 二进制（`--arch auto | dsv41 | mistral5`）同时内置 **DeepSeek-V4.1-Flash**（384 专家 MoE、1M 上下文、零显存宿主机 CPU 视觉与视频）与 **Mistral 5（`NemoChonk-Nano-95B-A7B-Preview`）**（512 专家 MXFP4 MoE、MTP-3、HPU 原生 Pixtral 视觉、零 Synapse MME 捕获与原生 RoCEv2）。依托预构建静态 Direct-SCAL 命令流，GaudiRun 在**长文 Prefill** 上尤为突出：冷预填最高达 **`35.8K tok/s`**（`128K 3.66 秒`、`1M 40.95 秒`），内存 Radix 命中 **`1M 1.48 秒`（`27.8 倍`）**，重启后 NVMe 命中 **`100K 0.288 秒`（`23.1 倍`）**，超 64K 部分前缀命中 **`750K 0.46~1.40 秒`（`34~103 倍`）**。
 
 | 模型与模式 | 拓扑 | 适用场景 | Prefill 与前缀复用亮点 | 冷解码实测（关前缀缓存） |
 | :--- | :--- | :--- | :--- | :--- |
-| **DeepSeek-V4.1-Flash** · 8 卡交互 | 8x HL-225（`DP2×TP4`） | 对话、编码助手、视觉/视频、1M | 冷预填 `18.0K~20.2K`；超 64K 部分命中加速（PR #6；P1 见 PR #8） | C=1 4K `236.8 tok/s`，提示词匹配 `544~568` |
+| **DeepSeek-V4.1-Flash** · 8 卡交互 | 8x HL-225（`DP2×TP4`） | 对话、编码助手、视觉/视频、1M | 冷预填 `18.0K~20.2K`；`750K` 部分命中 `0.46~1.40 秒` | C=1 4K `236.8 tok/s`，提示词匹配 `544~568` |
 | **DeepSeek-V4.1-Flash** · 8 卡吞吐 | 8x HL-225（`DP8×EP8`） | 高并发（`C=32~128`）、极速预填 | **冷预填 `30.0K~35.8K`**（`1M 40.95 秒`）；`1M` Radix `1.48 秒` | C=64 `4,037~4,094 tok/s`，C=128 峰值 `6,133`，纯显存 `32×1M` |
 | **DeepSeek-V4.1-Flash** · 4 卡紧凑 | 4x HL-225（`TP4×EP4`） | 半机 1M 长文（最高 `C=64`） | `1M` 分页 + 内存卸载（余 `1.53 GiB` HBM） | C=1 4K `184.5 tok/s`，120K `140.9`，1M C=64 `1,324` |
 | **Mistral 5**（`NemoChonk-Nano-95B`） | 1 / 2 / 4x HL-225 | 灵活 1–4 卡部署、HPU 视觉 | `2c TP2` 64K `4.53K`；`4c TP4` 64K **`4.72K~7.48K`**、`9/9` 捞针 | `DP4` `C=32 1,284~1,293`；`TP2` `C=1 192.8/228.9` |
@@ -67,7 +67,7 @@
 
 8 卡吞吐模式冷预填在 16K、32K、128K、1M 分别达 `30.0K`（`0.54 秒`）、`34.5K`（`0.95 秒`）、**`35.8K`（`3.66 秒`）**与 **`25.6K tok/s`（`40.95 秒`）**，HTTP 端到端实测与之接近（`30.1K~35.6K`、`1M 25.8K`、`3/3` 大海捞针）。8 卡交互模式为 `18.0K~20.2K tok/s`（`1M 16.6K`）。
 
-重复前缀下，内存 Radix 命中将 1M 首字延迟从 `41.2 秒` 压至 **`1.48 秒`（`27.8 倍`）**。开启 NVMe 持久化（`--prefix-disk-dir`）后，即使完全重启且内存清空，16K 首字延迟降至 `0.145 秒`（`8.8 倍`），100K 降至 **`0.288 秒`（`23.1 倍`）**，图片降至 `0.090 秒`（`25.8 倍`），带 CRC32、模型指纹、强杀保护与按图 SHA-256 隔离。超 64K 部分前缀命中由 PR #6 通过 Radix 优先路由与重叠预填加速（完整 P1 恢复见栈式 PR #8）。
+重复前缀下，内存 Radix 命中将 1M 首字延迟从 `41.2 秒` 压至 **`1.48 秒`（`27.8 倍`）**。开启 NVMe 持久化（`--prefix-disk-dir`）后，即使完全重启且内存清空，16K 首字延迟降至 `0.145 秒`（`8.8 倍`），100K 降至 **`0.288 秒`（`23.1 倍`）**，图片降至 `0.090 秒`（`25.8 倍`），带 CRC32、模型指纹、强杀保护与按图 SHA-256 隔离。超 64K 部分前缀命中亦消除断崖（`750K` 冷 `47.6 秒` → **`0.46~1.40 秒`**，`34~103 倍`）。
 
 ### 高并发自适应推测（物理缩桶）
 
@@ -203,8 +203,10 @@ python3 tools/extract_mistral5_vision.py --ckpt /mnt/models/NemoChonk-Nano-95B-A
 
 为消除超 64K 部分前缀命中的首字延迟断崖，并通过 `usage.prompt_cache_timing` 暴露各阶段耗时（`cache_source`、`prefill_stage_used`、`restore_ms`、`stage_upload_ms`、`tail_prefill_ms`）：
 
-- **Radix 优先路由 + 256 token 重叠预填**：热命中优先走快速恢复路径并守住滑窗边界（PR #6）。
-- **栈式 PR #8（Issue #5 P1）**：进一步补齐栈局部 8K MME 流式索引、4K/8K 分块 tile（4 卡 140K 索引 `-33%~-43%`）以及 `--prefix-cache-mb 0` 下的多 DP 挂起槽位原生接管。
+- **Radix 优先路由 + 256 token 重叠预填**：热命中优先走快速恢复路径并守住滑窗边界。
+- **栈局部 8K MME 流式索引与 4K/8K 分块 tile**：消除长尾退回小 tile，4 卡 140K 索引耗时降低 `33%~43%`，永久显存 `+0 B`。
+- **多 DP 挂起槽位原生接管**：即使 `--prefix-cache-mb 0`，长尾也能经临时 `/dev/shm` 转交全卡预填阶段，零残留。
+- **8 卡关键实测**：`750K` 冷预填 `47.6 秒` → **`0.46~1.40 秒`**（`34~103 倍`）；关前缀缓存下 `512K + 1038` 仅 `1.82 秒`（对比冷 `30.7 秒`，`4/4` 逐字一致）。
 
 ### OpenAI API 示例与默认采样
 
@@ -244,7 +246,7 @@ systemd 模板、全量 CLI 参数与新模型接入指南见 [`deploy/README.md
 ## V2.0 主要更新（按重要性排序）
 
 1. **多模型 V2 底座与 Mistral 5 生产后端**：完成六个模型无关核心库解耦（零模型符号泄漏），新增统一 `--arch auto | dsv41 | mistral5`，正式上线 Mistral 5（`1c` / `2c TP2` / `4c TP4` / `DP4` / `DP2×TP2`、零捕获主机合成 MME、HPU 原生 Pixtral 视觉与原生 RoCEv2）。
-2. **极速冷预填与超 64K 部分前缀恢复（Issue #5 / PR #6；P1 见 PR #8）**：冷预填最高 `35.8K tok/s`（`1M 40.95 秒`），落地 256 token 重叠预填、Radix 优先路由与 `usage.prompt_cache_timing`（PR #6）。栈式 PR #8 进一步补齐栈局部 8K MME 流式索引、4K/8K 分块 tile 与多 DP 挂起槽位原生接管。
+2. **极速冷预填与超 64K 部分前缀恢复（Issue #5 / PR #6 & PR #8）**：冷预填最高 `35.8K tok/s`（`1M 40.95 秒`）；落地 256 token 重叠预填、Radix 优先路由与 `usage.prompt_cache_timing`（PR #6），以及栈局部 8K MME 流式索引、4K/8K 分块 tile 与多 DP 挂起槽位原生接管（PR #8）。
 3. **Engram RAM 驻留与小内存 NVMe 分级缓存（PR #3）**：提供单文件打包格式 + 共享 TinyLFU + 跨卡合并 + `io_uring` `O_DIRECT`（128 GiB 内存档达满内存 `99.6%`），并将前缀缓存纳入驻留预算，支持防 fork 退化与常驻守护进程。
 4. **OpenAI 兼容性、默认采样对齐与 1 GiB 视觉缓存（PR #4）**：补齐 `/v1/models` 能力元数据（`Co-authored-by: Nat Tuck`）；双模型默认省略 `temperature` 上调为 `1.0`（`top_p=1.0`），支持 `min_p` 与 `repeat_penalty`，并将宿主机视觉 LRU 均扩容至 `1024 MiB`（`+0 B` HBM）。
 5. **可重定位发行包、Docker 与稳定性加固**：支持相对路径自动定位 TPC 内核、`O(N log N)` Tekken 分词（`32K` 无空格 `<25 ms`）、tmpfs 空间不足动态驱逐重试、清理 Compose 中废弃的 Mistral 5 MME 挂载，以及零泄漏优雅退出（`241` 个直接 TPC 内核、`0` GCC 警告）。

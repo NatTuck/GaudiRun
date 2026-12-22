@@ -7,8 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -428,6 +431,7 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
         };
         std::unique_ptr<ActivePrefill> active_prefill;
         double last_prefill_slice_ms = 0.0;
+        uint64_t promote_xfer_seq = 0;
 
         auto dispatch_local_evicts = [&](const std::vector<PrefixRadixDir::EvictedSlot>& evs) {
             if (evs.empty() || pfx_shm_share_en) return;
@@ -2058,7 +2062,113 @@ void run_scheduler_loop(ServerRuntimeContext& ctx) {
                             }
                             std::memcpy(rpc->pf_tokens, pl.req->prompt_ids.data(), plen * sizeof(int32_t));
                             set_rpc_vl_spans(pl.req->vl_rpc_spans);
-                            reclaim_stage_before_prefill(pl.r, active_prefill->off, active_prefill->total, pl.s);
+                            bool promoted_to_dummy = false;
+                            const bool try_promote_dummy =
+                                BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(
+                                    single_dp, engine.host_kv_offload_enabled(), /*resumed_from_park=*/true,
+                                    int(plen), pl.resume_start_off, dec_min_cap_cfg, PrefixKvLayout::kBlockTokens) &&
+                                pl.req->vl_rpc_spans.size() <= size_t(kMaxRpcVlSpans);
+                            if (try_promote_dummy) {
+                                const PrefixKvLayout p_layout = engine.prefix_kv_layout();
+                                const bool p_full_40l = (pl.resume_replay_min_pos == 0 ||
+                                                         (pl.resume_start_off - pl.resume_replay_min_pos) >= 128);
+                                const int p_num_blocks = pl.resume_start_off / PrefixKvLayout::kBlockTokens;
+                                const uint64_t p_ckpt_b = p_layout.ckpt_bytes(pl.resume_start_off, p_full_40l);
+                                const uint64_t total_shm_b = uint64_t(p_num_blocks) * p_layout.block_bytes + p_ckpt_b;
+                                const KvBudgetInfo cur_b_prom = engine.kv_budget();
+                                const uint64_t est_priv_prom = uint64_t(pl.resume_start_off) * 720ull;
+                                bool host_ok = true;
+                                if (cur_b_prom.host_private_budget_bytes > 0) {
+                                    for (int rr = 0; rr < sched_world; ++rr) {
+                                        const uint64_t base_r = active_est_priv_r[rr] + batch_est_priv_r[rr];
+                                        if (base_r + est_priv_prom > cur_b_prom.host_private_budget_bytes) {
+                                            host_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                const bool shm_ok = (total_shm_b > 0) &&
+                                                    (PrefixShmPool::query_shm_avail_bytes() >= total_shm_b + (256ull << 20));
+                                const std::string p_shm_name =
+                                    "/g2m_pkx_" + std::to_string(::getpid()) + "_" + std::to_string(++promote_xfer_seq);
+                                if (host_ok && shm_ok && p_shm_name.size() < sizeof(rpc->promote_shm_name)) {
+                                    // Free parked slots across ALL DP ranks before creating ephemeral /dev/shm handoff.
+                                    const int st_frames_prom =
+                                        (engine.kv_paged_enabled() && cur_b_prom.stage_max_seq > 0 &&
+                                         active_prefill->total <= cur_b_prom.stage_max_seq)
+                                            ? KvGeometry::stage_frames_for(active_prefill->total)
+                                            : 0;
+                                    for (int rr = 0; rr < sched_world; ++rr) {
+                                        if (rr == pl.r) {
+                                            reclaim_stage_before_prefill(rr, active_prefill->off, active_prefill->total, pl.s);
+                                        } else {
+                                            const int need_pg = engine.kv_paged_enabled()
+                                                                    ? KvGeometry::pages_for_tokens(pl.resume_start_off)
+                                                                    : 0;
+                                            reclaim_parked_for(rr, /*need_slots=*/0, /*need_pages=*/need_pg,
+                                                               /*need_host_bytes=*/est_priv_prom,
+                                                               /*need_stage_frames=*/st_frames_prom,
+                                                               /*batch_res_pages_cur=*/0,
+                                                               active_est_priv_r[rr], batch_est_priv_r[rr],
+                                                               /*protect_slot=*/-1, /*stage_need_includes_pages=*/true);
+                                        }
+                                    }
+                                    struct EphemeralShmGuard {
+                                        std::string name;
+                                        int fd = -1;
+                                        ~EphemeralShmGuard() {
+                                            if (fd >= 0) {
+                                                const int ft_rc = ::ftruncate(fd, 0);
+                                                (void)ft_rc;
+                                                (void)::close(fd);
+                                            }
+                                            if (!name.empty()) (void)::shm_unlink(name.c_str());
+                                        }
+                                    } shm_guard{p_shm_name, -1};
+                                    shm_guard.fd = ::shm_open(p_shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+                                    int prom_fa = -1;
+                                    if (shm_guard.fd >= 0) {
+                                        do {
+                                            prom_fa = ::posix_fallocate(shm_guard.fd, 0, off_t(total_shm_b));
+                                        } while (prom_fa == EINTR);
+                                    }
+                                    if (shm_guard.fd >= 0 && (prom_fa == 0 || prom_fa == EOPNOTSUPP) &&
+                                        ::ftruncate(shm_guard.fd, off_t(total_shm_b)) == 0) {
+                                        rpc->promote_owner_dp = pl.r;
+                                        rpc->promote_src_slot = pl.s;
+                                        rpc->promote_dst_slot = dummy_slot;
+                                        rpc->promote_prefix_len = pl.resume_start_off;
+                                        rpc->promote_replay_min_pos = pl.resume_replay_min_pos;
+                                        rpc->promote_reserve_tokens = pl.req->kv_reserved_tokens;
+                                        rpc->promote_full_40l = p_full_40l ? 1 : 0;
+                                        rpc->promote_ok = 0;
+                                        rpc->promote_shm_bytes = total_shm_b;
+                                        std::memcpy(rpc->promote_shm_name, p_shm_name.c_str(), p_shm_name.size() + 1);
+                                        const auto t_prom0 = std::chrono::steady_clock::now();
+                                        dispatch_cmd(CMD_PROMOTE_PARKED);
+                                        const uint64_t prom_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - t_prom0).count());
+                                        if (rpc->promote_ok != 0) {
+                                            promoted_to_dummy = true;
+                                            active_prefill->use_dummy = true;
+                                            active_prefill->need_reset = false;
+                                            if (!p_full_40l) {
+                                                active_prefill->replay_min_pos =
+                                                    std::max(pl.resume_replay_min_pos, pl.resume_start_off);
+                                            }
+                                            pl.req->restore_us.store(prom_us, std::memory_order_relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            if (promoted_to_dummy) {
+                                for (int rr = 0; rr < sched_world; ++rr) {
+                                    reclaim_stage_before_prefill(rr, active_prefill->off, active_prefill->total,
+                                                                 (rr == pl.r) ? pl.s : -1);
+                                }
+                            } else {
+                                reclaim_stage_before_prefill(pl.r, active_prefill->off, active_prefill->total, pl.s);
+                            }
                             active_prefill->save_points =
                                 build_save_points(pl.req->prompt_ids, active_prefill->total, active_prefill->off,
                                                   active_prefill->interior_pos);

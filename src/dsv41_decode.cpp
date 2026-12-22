@@ -857,84 +857,252 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
             const uint32_t max_cmp_l = uint32_t((kv_owner_l < 3) ? kv_.max_cmp_r2 : kv_.max_cmp_r1);
             const uint32_t cand_mode_l = (l == 20) ? 1u : 0u;
             const uint32_t n_segs = (uint32_t(clen_max_l) + 65535u) >> 16;
-            DirectPlan pl_seg(rt_);
-            {
-                SobTracker sob_s;
-                const uint32_t s_isc[3] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0), cand_mode_l | 0x40000000u};
-                const int st_isc[3] = {-1, -1, 0};
-                if (kv_.compact_idx) {
-                    const uint32_t s_isc_v2[4] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
-                                                  cand_mode_l | 0x40000000u,
-                                                  kv_.paged_idx ? slot_fold_const(kv_slot) : kSlotFoldLegacy};
-                    const int st_isc_v2[4] = {-1, -1, 0, -1};
-                    DirectTpcTensor t_isc[9] = {
-                        t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, T),
-                        t_idx_data_quad(kv_, kv_owner_l, kv_slot, 1u),
-                        t_idx_sc_quad(kv_, kv_owner_l, kv_slot, 1u),
-                        t2(sc_.iw, DType::F32, kIdxHeads, T),
-                        t1(sc_.pos_buf, DType::I32, 1),
-                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
-                        t2(sc_.cand_cnt, DType::I32, 64u, T),
-                        t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
-                        t_idx_pt(kv_, kv_owner_l, sc_.pos_buf),
-                    };
-                    sob_s.add_tpc(pl_seg, k_.indexer_score_f4, t_isc, s_isc_v2, uint32_t(24 * T),
-                                  false, -2, 0, 24, {}, st_isc_v2);
-                } else {
-                    DirectTpcTensor t_isc[7] = {
-                        t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, T),
-                        t2(kv_.idx_addr(kv_owner_l, kv_slot), DType::BF16, kIdxDim, max_cmp_l),
-                        t2(sc_.iw, DType::F32, kIdxHeads, T),
-                        t1(sc_.pos_buf, DType::I32, 1),
-                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
-                        t2(sc_.cand_cnt, DType::I32, 64u, T),
-                        t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
-                    };
-                    sob_s.add_tpc(pl_seg, k_.indexer_score, t_isc, s_isc, uint32_t(24 * T),
-                                  false, -2, 0, 24, {}, st_isc);
+            struct DynIdxWave {
+                int t_base;
+                uint32_t tw;
+                const MmeTemplate* tmpl;
+            };
+            std::vector<DynIdxWave> dyn_waves;
+            uint32_t max_tw = 1u;
+            const uint32_t ik_cap_l = kv_.stream_idx_mirror ? kv_.idx_mirror_cap : max_cmp_l;
+            const bool ik_src_ok = kv_.compact_idx ? (kv_.stream_idx_mirror || kv_.index_mirror) : true;
+            const bool mme_tmpl_ok =
+                ik_src_ok &&
+                (sc_.idx_scores_stride == 65536u) &&
+                (mme_p_idx_dot_t16_8192_.signal_count > 0) &&
+                (mme_d_idx_dot_t6_8192_.signal_count > 0) &&
+                (mme_d_idx_dot_t2_8192_.signal_count > 0) &&
+                (mme_d_idx_dot_t1_8192_.signal_count > 0) &&
+                (kv_.stream_idx_mirror ? (ik_cap_l >= 65536u)
+                                       : (((uint32_t(clen_max_l) + 8191u) & ~8191u) <= ik_cap_l));
+            if (mme_tmpl_ok) {
+                dyn_waves.reserve(size_t((T + 15) / 16 + 4));
+                int rem_t = T;
+                int cur_t = 0;
+                while (rem_t > 0) {
+                    uint32_t tw = 1u;
+                    const MmeTemplate* tmpl = &mme_d_idx_dot_t1_8192_;
+                    if (rem_t >= 16) {
+                        tw = 16u;
+                        tmpl = &mme_p_idx_dot_t16_8192_;
+                    } else if (rem_t >= 6) {
+                        tw = 6u;
+                        tmpl = &mme_d_idx_dot_t6_8192_;
+                    } else if (rem_t >= 3 && mme_d_idx_dot_t3_8192_.signal_count > 0) {
+                        tw = 3u;
+                        tmpl = &mme_d_idx_dot_t3_8192_;
+                    } else if (rem_t >= 2) {
+                        tw = 2u;
+                        tmpl = &mme_d_idx_dot_t2_8192_;
+                    }
+                    dyn_waves.push_back({cur_t, tw, tmpl});
+                    if (tw > max_tw) max_tw = tw;
+                    cur_t += int(tw);
+                    rem_t -= int(tw);
                 }
-                DirectTpcTensor t_p1[8] = {
-                    t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
-                    t1(sc_.pos_buf, DType::I32, 1),
-                    t2(sc_.cand_blocks, DType::I32, 2048u, T),
-                    t2(sc_.cand_cnt, DType::I32, 64u, T),
-                    t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
-                    t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
-                    t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
-                    t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
-                };
-                const uint32_t s_p1_0[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
-                                            cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 0u};
-                const uint32_t s_p1_1[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
-                                            cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 1u};
-                const int st_p1[6] = {-1, -1, 1, -1, -1, -1};
-                sob_s.add_tpc(pl_seg, k_.indexer_topk_p1, t_p1, s_p1_0, uint32_t(24 * T),
-                              false, -2, 0, 24, {}, st_p1);
-                sob_s.add_tpc(pl_seg, k_.indexer_topk_p1, t_p1, s_p1_1, uint32_t(24 * T),
-                              false, -2, 0, 24, {}, st_p1);
-                DirectTpcTensor t_p2[10] = {
-                    t1(sc_.pos_buf, DType::I32, 1),
-                    t2(sc_.cand_blocks, DType::I32, 2048u, T),
-                    t2(sc_.cand_cnt, DType::I32, 64u, T),
-                    t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
-                    t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
-                    t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
-                    t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
-                    t2(sc_.c_idxs, DType::I32, kIdxTopK, T),
-                    t2(sc_.stream_topk_val, DType::F32, kIdxTopK, T),
-                    t2(sc_.stream_cand_val, DType::F32, 2048u, T),
-                };
-                sob_s.add_tpc(pl_seg, k_.indexer_topk, t_p2, s_p1_0, uint32_t(T),
-                              false, -2, 0, 24, {}, st_p1);
-                sob_s.add_tpc(pl_seg, k_.indexer_topk, t_p2, s_p1_1, uint32_t(T),
-                              /*is_final=*/true, -2, 0, 24, {}, st_p1);
-                pl_seg.prepare();
             }
-            for (uint32_t seg = 0u; seg < n_segs; ++seg) {
-                const uint32_t nf_flag = (seg + 1u == n_segs && n_segs > 1u) ? 0x400u : 0u;
-                pl_seg.patch_srf(0, cand_mode_l | 0x40000000u | (seg << 16));
-                pl_seg.patch_srf(1, cand_mode_l | 0x200u | nf_flag | (seg << 16));
-                pl_seg.run();
+            const uint64_t d_wave_bytes = align_up(uint64_t(max_tw) * kIdxHeads * 8192ull * 4ull);
+            const bool mme_dyn_idx_ok = mme_tmpl_ok && !dyn_waves.empty() &&
+                                        (rt_.sram_usable() >= d_wave_bytes * 2ull + 4096ull);
+            if (mme_dyn_idx_ok) {
+                // Issue #5 P1-1: Stack-local MME 8K-tile streaming indexer (0 permanent code_pool, +0 B HBM).
+                const uint64_t iq_tok_b = uint64_t(kIdxHeads) * kIdxDim * 2ull;
+                const uint64_t s_d0 = align_up(rt_.sram_base());
+                const uint64_t s_d1 = align_up(s_d0 + d_wave_bytes);
+                const uint64_t s_d[2] = {s_d0, s_d1};
+                const uint64_t ik_mme_def = kv_.compact_idx ? kv_.idx_mirror(kv_owner_l)
+                                                             : kv_.idx_addr(kv_owner_l, kv_slot);
+                DirectPlan pl_mme(rt_);
+                {
+                    SobTracker sob_m_tr;
+                    const int sob_m[2] = {0, 1};
+                    const int sob_r[2] = {2, 3};
+                    uint32_t acc_m[2] = {0u, 0u};
+                    uint32_t acc_r[2] = {0u, 0u};
+                    auto emit_mme = [&](size_t wi) {
+                        const uint32_t b = uint32_t(wi & 1u);
+                        const int f_buf = (b == 0u) ? 3 : 2;
+                        pl_mme.add_mme(*dyn_waves[wi].tmpl,
+                                       sc_.iq + uint64_t(dyn_waves[wi].t_base) * iq_tok_b,
+                                       ik_mme_def, s_d[b], 0,
+                                       (wi < 2u) ? -1 : sob_r[b], (wi < 2u) ? 0u : acc_r[b],
+                                       sob_m[b], {-1, 0, -1, -1}, f_buf);
+                        acc_m[b] += dyn_waves[wi].tmpl->signal_count;
+                    };
+                    auto emit_tpc = [&](size_t wi) {
+                        const uint32_t b = uint32_t(wi & 1u);
+                        const int f_buf = (b == 0u) ? 3 : 2;
+                        const uint32_t tw = dyn_waves[wi].tw;
+                        DirectTpcTensor tr[5] = {
+                            t3(s_d[b], DType::F32, 8192u, kIdxHeads, tw),
+                            t2(sc_.iw, DType::F32, kIdxHeads, T),
+                            t1(sc_.pos_buf, DType::I32, 1u),
+                            t2(sc_.cand_cnt, DType::I32, 64u, T),
+                            t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
+                        };
+                        const uint32_t sr[5] = {uint32_t(dyn_waves[wi].t_base), 0u, uint32_t(ratio_l),
+                                                uint32_t(is_prefill ? 1u : 0u), 0u};
+                        const int st_r[5] = {-1, 0, -1, -1, -1};
+                        const int sig = (wi + 2u < dyn_waves.size()) ? sob_r[b] : -1;
+                        const uint32_t cr = sob_m_tr.add_tpc_into(pl_mme, k_.indexer_mme_reduce, tr, sr,
+                                                                  128u * tw, sob_m[b], acc_m[b],
+                                                                  sig, 24, {}, st_r, f_buf);
+                        if (sig >= 0) acc_r[b] += cr;
+                    };
+                    emit_mme(0u);
+                    for (size_t wi = 0u; wi < dyn_waves.size(); ++wi) {
+                        if (wi + 1u < dyn_waves.size()) emit_mme(wi + 1u);
+                        emit_tpc(wi);
+                    }
+                    pl_mme.prepare();
+                }
+                DirectPlan pl_topk(rt_);
+                {
+                    SobTracker sob_tk;
+                    DirectTpcTensor t_p1[8] = {
+                        t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
+                        t1(sc_.pos_buf, DType::I32, 1),
+                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                        t2(sc_.cand_cnt, DType::I32, 64u, T),
+                        t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
+                        t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
+                    };
+                    const uint32_t s_p1_0[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
+                                                cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 0u};
+                    const uint32_t s_p1_1[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
+                                                cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 1u};
+                    const int st_tk[6] = {-1, -1, 0, -1, -1, -1};
+                    sob_tk.add_tpc(pl_topk, k_.indexer_topk_p1, t_p1, s_p1_0, uint32_t(24 * T),
+                                   false, -2, 0, 24, {}, st_tk);
+                    sob_tk.add_tpc(pl_topk, k_.indexer_topk_p1, t_p1, s_p1_1, uint32_t(24 * T),
+                                   false, -2, 0, 24, {}, st_tk);
+                    DirectTpcTensor t_p2[10] = {
+                        t1(sc_.pos_buf, DType::I32, 1),
+                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                        t2(sc_.cand_cnt, DType::I32, 64u, T),
+                        t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
+                        t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
+                        t2(sc_.c_idxs, DType::I32, kIdxTopK, T),
+                        t2(sc_.stream_topk_val, DType::F32, kIdxTopK, T),
+                        t2(sc_.stream_cand_val, DType::F32, 2048u, T),
+                    };
+                    sob_tk.add_tpc(pl_topk, k_.indexer_topk, t_p2, s_p1_0, uint32_t(T),
+                                   false, -2, 0, 24, {}, st_tk);
+                    sob_tk.add_tpc(pl_topk, k_.indexer_topk, t_p2, s_p1_1, uint32_t(T),
+                                   /*is_final=*/true, -2, 0, 24, {}, st_tk);
+                    pl_topk.prepare();
+                }
+                if (kv_.compact_idx && !kv_.stream_idx_mirror && kv_.index_mirror) {
+                    ensure_idx_mirror(kv_slot, start_pos + T);
+                }
+                for (uint32_t seg = 0u; seg < n_segs; ++seg) {
+                    const uint32_t k_seg = seg << 16;
+                    const uint32_t seg_len = std::min<uint32_t>(65536u, uint32_t(clen_max_l) - k_seg);
+                    const uint32_t seg_tiles = (seg_len + 8191u) >> 13;
+                    if (kv_.compact_idx && kv_.stream_idx_mirror) {
+                        patch_idx_unpack_seg(kv_owner_l, kv_slot, int(k_seg), int(seg_len), ratio_l,
+                                             /*zero_base_dst=*/true);
+                        idx_unpack_seg_[0]->run();
+                    }
+                    const uint64_t ik_seg_base =
+                        (kv_.compact_idx && kv_.stream_idx_mirror)
+                            ? kv_.idx_mirror(kv_owner_l)
+                            : ((kv_.compact_idx ? kv_.idx_mirror(kv_owner_l)
+                                                : kv_.idx_addr(kv_owner_l, kv_slot)) +
+                               uint64_t(k_seg) * kIdxDim * 2ull);
+                    for (uint32_t ti = 0u; ti < seg_tiles; ++ti) {
+                        pl_mme.patch_addr(0, ik_seg_base + uint64_t(ti) * 8192ull * kIdxDim * 2ull);
+                        pl_mme.patch_srf(0, k_seg + ti * 8192u);
+                        pl_mme.run();
+                    }
+                    const uint32_t nf_flag = (seg + 1u == n_segs && n_segs > 1u) ? 0x400u : 0u;
+                    pl_topk.patch_srf(0, cand_mode_l | 0x200u | nf_flag | (seg << 16));
+                    pl_topk.run();
+                }
+            } else {
+                DirectPlan pl_seg(rt_);
+                {
+                    SobTracker sob_s;
+                    const uint32_t s_isc[3] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0), cand_mode_l | 0x40000000u};
+                    const int st_isc[3] = {-1, -1, 0};
+                    if (kv_.compact_idx) {
+                        const uint32_t s_isc_v2[4] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
+                                                      cand_mode_l | 0x40000000u,
+                                                      kv_.paged_idx ? slot_fold_const(kv_slot) : kSlotFoldLegacy};
+                        const int st_isc_v2[4] = {-1, -1, 0, -1};
+                        DirectTpcTensor t_isc[9] = {
+                            t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, T),
+                            t_idx_data_quad(kv_, kv_owner_l, kv_slot, 1u),
+                            t_idx_sc_quad(kv_, kv_owner_l, kv_slot, 1u),
+                            t2(sc_.iw, DType::F32, kIdxHeads, T),
+                            t1(sc_.pos_buf, DType::I32, 1),
+                            t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                            t2(sc_.cand_cnt, DType::I32, 64u, T),
+                            t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
+                            t_idx_pt(kv_, kv_owner_l, sc_.pos_buf),
+                        };
+                        sob_s.add_tpc(pl_seg, k_.indexer_score_f4, t_isc, s_isc_v2, uint32_t(24 * T),
+                                      false, -2, 0, 24, {}, st_isc_v2);
+                    } else {
+                        DirectTpcTensor t_isc[7] = {
+                            t3(sc_.iq, DType::BF16, kIdxDim, kIdxHeads, T),
+                            t2(kv_.idx_addr(kv_owner_l, kv_slot), DType::BF16, kIdxDim, max_cmp_l),
+                            t2(sc_.iw, DType::F32, kIdxHeads, T),
+                            t1(sc_.pos_buf, DType::I32, 1),
+                            t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                            t2(sc_.cand_cnt, DType::I32, 64u, T),
+                            t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
+                        };
+                        sob_s.add_tpc(pl_seg, k_.indexer_score, t_isc, s_isc, uint32_t(24 * T),
+                                      false, -2, 0, 24, {}, st_isc);
+                    }
+                    DirectTpcTensor t_p1[8] = {
+                        t2(sc_.idx_scores, DType::F32, sc_.idx_scores_stride, T),
+                        t1(sc_.pos_buf, DType::I32, 1),
+                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                        t2(sc_.cand_cnt, DType::I32, 64u, T),
+                        t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
+                        t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
+                    };
+                    const uint32_t s_p1_0[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
+                                                cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 0u};
+                    const uint32_t s_p1_1[6] = {uint32_t(ratio_l), uint32_t(is_prefill ? 1 : 0),
+                                                cand_mode_l | 0x200u, uint32_t(kIdxTopK), 2048u, 1u};
+                    const int st_p1[6] = {-1, -1, 1, -1, -1, -1};
+                    sob_s.add_tpc(pl_seg, k_.indexer_topk_p1, t_p1, s_p1_0, uint32_t(24 * T),
+                                  false, -2, 0, 24, {}, st_p1);
+                    sob_s.add_tpc(pl_seg, k_.indexer_topk_p1, t_p1, s_p1_1, uint32_t(24 * T),
+                                  false, -2, 0, 24, {}, st_p1);
+                    DirectTpcTensor t_p2[10] = {
+                        t1(sc_.pos_buf, DType::I32, 1),
+                        t2(sc_.cand_blocks, DType::I32, 2048u, T),
+                        t2(sc_.cand_cnt, DType::I32, 64u, T),
+                        t2(sc_.cand_bmax, DType::F32, sc_.cand_bmax_stride, T),
+                        t3(sc_.topk_tmp_val, DType::F32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_idx, DType::I32, kIdxTopK, 24u, T),
+                        t3(sc_.topk_tmp_cnt, DType::I32, 64u, 24u, T),
+                        t2(sc_.c_idxs, DType::I32, kIdxTopK, T),
+                        t2(sc_.stream_topk_val, DType::F32, kIdxTopK, T),
+                        t2(sc_.stream_cand_val, DType::F32, 2048u, T),
+                    };
+                    sob_s.add_tpc(pl_seg, k_.indexer_topk, t_p2, s_p1_0, uint32_t(T),
+                                  false, -2, 0, 24, {}, st_p1);
+                    sob_s.add_tpc(pl_seg, k_.indexer_topk, t_p2, s_p1_1, uint32_t(T),
+                                  /*is_final=*/true, -2, 0, 24, {}, st_p1);
+                    pl_seg.prepare();
+                }
+                for (uint32_t seg = 0u; seg < n_segs; ++seg) {
+                    const uint32_t nf_flag = (seg + 1u == n_segs && n_segs > 1u) ? 0x400u : 0u;
+                    pl_seg.patch_srf(0, cand_mode_l | 0x40000000u | (seg << 16));
+                    pl_seg.patch_srf(1, cand_mode_l | 0x200u | nf_flag | (seg << 16));
+                    pl_seg.run();
+                }
             }
             if (split_hk) {
                 const int n_lat_l = (kv_src_l >= 0)

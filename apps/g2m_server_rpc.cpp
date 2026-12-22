@@ -5,8 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <random>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace g2m {
 namespace srv_detail {
@@ -1506,6 +1509,137 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
             rpc->res_ok[rank] = engine.kv_reserve(rpc->res_slot, rpc->res_tokens) ? 1 : 0;
         } else {
             rpc->res_ok[rank] = 1;
+        }
+    } else if (cmd == CMD_PROMOTE_PARKED) {
+        const int plen = rpc->promote_prefix_len;
+        const bool rmin_ok = (rpc->promote_replay_min_pos >= 0 && rpc->promote_replay_min_pos <= plen);
+        const bool full_40l = (rpc->promote_full_40l != 0) &&
+                              (rpc->promote_replay_min_pos == 0 || (plen - rpc->promote_replay_min_pos) >= 128);
+        const PrefixKvLayout layout = engine.prefix_kv_layout();
+        const int num_blocks = (plen >= PrefixKvLayout::kBlockTokens) ? (plen / PrefixKvLayout::kBlockTokens) : 0;
+        const uint64_t blk_bytes = layout.block_bytes;
+        const uint64_t ckpt_bytes = (plen >= PrefixKvLayout::kBlockTokens) ? layout.ckpt_bytes(plen, full_40l) : 0ull;
+        const uint64_t expect_bytes = uint64_t(num_blocks) * blk_bytes + ckpt_bytes;
+        const bool name_terminated =
+            std::memchr(rpc->promote_shm_name, '\0', sizeof(rpc->promote_shm_name)) != nullptr;
+        const bool geom_ok = rmin_ok && name_terminated && (rpc->promote_shm_name[0] != '\0') &&
+                             (plen >= PrefixKvLayout::kBlockTokens) && ((plen & 1) == 0) &&
+                             (num_blocks > 0) && (expect_bytes > 0) &&
+                             (rpc->promote_shm_bytes >= expect_bytes);
+        MmappedVlSpans vl_mm;
+        ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, plen, /*map_data=*/false));
+        struct ShmMapGuard {
+            int fd = -1;
+            void* addr = nullptr;
+            size_t len = 0;
+            ~ShmMapGuard() {
+                if (addr && addr != MAP_FAILED) (void)::munmap(addr, len);
+                if (fd >= 0) (void)::close(fd);
+            }
+        };
+        // Phase 1: Owner DP leader exports parked slot KV into ephemeral /dev/shm; TP peers stay CoW-symmetric.
+        if (dp_r == rpc->promote_owner_dp && is_dp_leader) {
+            rpc->promote_ok = 0;
+            for (int r = 0; r < kMaxRanks; ++r) rpc->promote_rank_ok[r] = 0;
+            try {
+                if (!geom_ok) throw std::runtime_error("invalid promote geometry or shm name");
+                ShmMapGuard mg;
+                mg.fd = ::shm_open(rpc->promote_shm_name, O_RDWR, 0600);
+                if (mg.fd < 0) throw std::runtime_error("shm_open(O_RDWR) failed");
+                mg.len = size_t(rpc->promote_shm_bytes);
+                mg.addr = ::mmap(nullptr, mg.len, PROT_READ | PROT_WRITE, MAP_SHARED, mg.fd, 0);
+                if (mg.addr == MAP_FAILED) throw std::runtime_error("mmap(RW) failed");
+                auto* base = static_cast<uint8_t*>(mg.addr);
+                std::vector<uint8_t*> bptrs(static_cast<size_t>(num_blocks), nullptr);
+                for (int b = 0; b < num_blocks; ++b) bptrs[size_t(b)] = base + uint64_t(b) * blk_bytes;
+                uint8_t* cptr = base + uint64_t(num_blocks) * blk_bytes;
+                engine.snapshot_kv_radix(rpc->promote_src_slot, plen, full_40l, 0, num_blocks,
+                                         bptrs.data(), cptr, size_t(ckpt_bytes), /*save_ckpt=*/true,
+                                         rpc->pf_tokens);
+                rpc->promote_ok = 1;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[promote_parked] snapshot failed: %s\n", e.what());
+                rpc->promote_ok = 0;
+            }
+        } else if (tp4 && dp_r == rpc->promote_owner_dp && !is_dp_leader) {
+            try {
+                if (geom_ok) {
+                    engine.snapshot_kv_radix(rpc->promote_src_slot, plen, full_40l, 0, 0,
+                                             nullptr, nullptr, 0u, /*save_ckpt=*/false, rpc->pf_tokens);
+                }
+            } catch (...) {}
+        }
+        coord.barrier();
+
+        // Phase 2: ALL ranks restore into replicated dummy_slot (zero_copy_views=false so shm unlinks right after).
+        rpc->promote_rank_ok[rank] = 0;
+        if (rpc->promote_ok != 0 && geom_ok) {
+            try {
+                ShmMapGuard mg;
+                mg.fd = ::shm_open(rpc->promote_shm_name, O_RDONLY, 0600);
+                if (mg.fd < 0) throw std::runtime_error("shm_open(O_RDONLY) failed");
+                mg.len = size_t(rpc->promote_shm_bytes);
+                mg.addr = ::mmap(nullptr, mg.len, PROT_READ, MAP_SHARED, mg.fd, 0);
+                if (mg.addr == MAP_FAILED) throw std::runtime_error("mmap(RO) failed");
+                const auto* base = static_cast<const uint8_t*>(mg.addr);
+                std::vector<const uint8_t*> bptrs(static_cast<size_t>(num_blocks), nullptr);
+                for (int b = 0; b < num_blocks; ++b) bptrs[size_t(b)] = base + uint64_t(b) * blk_bytes;
+                const uint8_t* cptr = base + uint64_t(num_blocks) * blk_bytes;
+                engine.restore_kv_radix(rpc->promote_dst_slot, plen, full_40l, num_blocks,
+                                        bptrs.data(), cptr, size_t(ckpt_bytes), rpc->pf_tokens,
+                                        /*zero_copy_views=*/false, /*allow_sharded_ag=*/false, nullptr);
+                // Verify owner DP rank has exact admission headroom to re-reserve promote_src_slot
+                // after releasing src_slot in Phase 3 (accounts for CoW refcnt>1 shared pages & unmapped res).
+                bool reserve_headroom_ok = true;
+                if (dp_r == rpc->promote_owner_dp && engine.kv_paged_enabled() && rpc->promote_reserve_tokens > 0) {
+                    const int cur_admit = engine.kv_budget().admission_free_pages;
+                    const int freed_by_src = engine.kv_release_freed_admission_pages(rpc->promote_src_slot);
+                    const int need_res = KvGeometry::pages_for_tokens(rpc->promote_reserve_tokens);
+                    if (cur_admit + freed_by_src < need_res) {
+                        reserve_headroom_ok = false;
+                        std::fprintf(stderr,
+                                     "[promote_parked] rank %d insufficient pages to re-reserve src slot "
+                                     "(admit=%d + freed_src=%d < need=%d)\n",
+                                     rank, cur_admit, freed_by_src, need_res);
+                    }
+                }
+                rpc->promote_rank_ok[rank] = reserve_headroom_ok ? 1 : 0;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[promote_parked] rank %d restore failed: %s\n", rank, e.what());
+                rpc->promote_rank_ok[rank] = 0;
+            }
+        }
+        coord.barrier();
+
+        // Phase 3: Consensus across all ranks; release src on success (preserving reservation) or dst on failure.
+        bool all_ok = (rpc->promote_ok != 0);
+        const int ws = engine.config().world_size;
+        for (int r = 0; r < ws; ++r) {
+            if (rpc->promote_rank_ok[r] == 0) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) {
+            if (rpc->promote_ok != 0) {
+                if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
+                    engine.kv_release(rpc->promote_dst_slot);
+                }
+                engine.reset_slot(rpc->promote_dst_slot);
+            }
+            coord.barrier();
+            if (rank == 0) rpc->promote_ok = 0;
+        } else if (dp_r == rpc->promote_owner_dp) {
+            if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
+                engine.kv_release(rpc->promote_src_slot);
+                if (engine.kv_paged_enabled() && rpc->promote_reserve_tokens > 0) {
+                    if (!engine.kv_reserve(rpc->promote_src_slot, rpc->promote_reserve_tokens)) {
+                        std::fprintf(stderr,
+                                     "[promote_parked] WARN rank %d kv_reserve(slot=%d, toks=%d) failed after release\n",
+                                     rank, rpc->promote_src_slot, rpc->promote_reserve_tokens);
+                    }
+                }
+            }
         }
     } else if (cmd == CMD_PREFILL_DP) {
         const int slot = rpc->dp_pf_slot[dp_r];
