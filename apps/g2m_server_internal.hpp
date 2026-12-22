@@ -93,6 +93,7 @@ enum RpcCmd : uint32_t {
     CMD_MOVE_SLOT = 14,
     CMD_KV_RESERVE = 15,
     CMD_SLOT_PREPARE = 16,
+    CMD_PROMOTE_PARKED = 17,
 };
 
 struct alignas(64) ServerRpcBoard {
@@ -159,6 +160,19 @@ struct alignas(64) ServerRpcBoard {
     int32_t copy_dst_slot = 0;
     int32_t copy_target_rank = -1;  // -1 = copy across ALL ranks (c1_replicated)
     int32_t copy_seq_len = 0;
+
+    // Issue #5 P1-2: Multi-DP ResumeParked -> dummy_slot promotion via ephemeral /dev/shm handoff
+    int32_t promote_owner_dp = 0;
+    int32_t promote_src_slot = 0;
+    int32_t promote_dst_slot = kDefaultSlotsPerRank;
+    int32_t promote_prefix_len = 0;
+    int32_t promote_replay_min_pos = 0;
+    int32_t promote_reserve_tokens = 0;
+    uint8_t promote_full_40l = 1;
+    uint8_t promote_ok = 0;
+    uint8_t promote_rank_ok[kMaxRanks]{};
+    uint64_t promote_shm_bytes = 0;
+    char promote_shm_name[64]{};
 
     // Phase 4A W3: CMD_SLOT_RELEASE, CMD_MOVE_SLOT, CMD_KV_RESERVE
     int32_t rel_target_rank = -1;

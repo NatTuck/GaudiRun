@@ -214,6 +214,17 @@ struct BorrowAndParkPolicy {
         return radix_hit_len >= min_hit;
     }
 
+    // Issue #5 P1-2: Promote multi-DP ResumeParked slot to replicated dummy_slot + PrefillStage
+    // when delta exceeds dp_resume_slice_cap (even with --prefix-cache-mb 0 or evicted Radix).
+    static constexpr bool should_promote_multi_dp_park_to_dummy(
+        bool single_dp, bool host_kv_offload_enabled, bool resumed_from_park,
+        int prompt_len, int park_resume_pos, int decode_linear_cap,
+        int min_radix_block = 256) {
+        if (single_dp || !host_kv_offload_enabled || !resumed_from_park) return false;
+        if (park_resume_pos < min_radix_block || (park_resume_pos & 1) != 0) return false;
+        return (prompt_len - park_resume_pos) > dp_resume_slice_cap(decode_linear_cap);
+    }
+
     // Phase 4A W2 three-region prefill staging predicate (Issue #5 P0 fast-fix Option A):
     //   - Cold/resume fitting inside Decode HBM cap (total <= decode_hbm_cap): stays in Decode (0 borrow, 0 remap)
     //   - Exceeds PrefillStage capacity (total > stage_max_seq): stays in Decode remap (cannot fit stage)

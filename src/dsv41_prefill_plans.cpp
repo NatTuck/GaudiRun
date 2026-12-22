@@ -274,6 +274,7 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
     const bool is512  = (chunk_T == 512);
     const bool is_big = is512 || is1024 || is2048;
     const bool is256  = (chunk_T == kWinCap);
+    const bool is128  = (chunk_T == kWinSize);
     const bool sp4_only   = is_big;
     const bool linear_win = is_big;
     const uint32_t UT = uint32_t(chunk_T);       // 128, 256, 512, 1024, or 2048
@@ -1621,8 +1622,8 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
             (use_pf_idx_fp8_ && (is_big || is256)) ||
             (is_big && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
             (is_big && idx_sub_T <= 512u && mme_p_idx_dot_t16_8192_.signal_count > 0) ||
-            (is256 && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
-            (is256 && mme_p_idx_dot_t16_8192_.signal_count > 0);
+            ((is256 || is128) && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) ||
+            ((is256 || is128) && mme_p_idx_dot_t16_8192_.signal_count > 0);
         const bool trim_idx_pool = sp4_only && is_big && have_idx_8k;
         SharedPfIdxPlans* shared_idx = (idx_sub_T == 1024u) ? &shared_idx1024_
                                                             : ((idx_sub_T == 256u) ? &shared_idx256_ : nullptr);
@@ -1701,14 +1702,15 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     for (int ti = 0; ti < 4; ++ti) if (want_4k_slot(ti))
                         pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_t16_4096_, 4096u, /*split_2x=*/true,
                                                                (is2048 && !share_idx_halves) ? (ti >> 1) : 0, false, 0u, false, share_idx_halves);
-                } else if (is256 && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_4096_.signal_count > 0) {
+                } else if ((is256 || is128) && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_4096_.signal_count > 0) {
                     pf.idx_mme_4k_bf16 = true;
                     for (int ti = 0; ti < 4; ++ti) if (want_4k_slot(ti))
                         pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_bf16_t16_4096_, 4096u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/true, 16u);
-                } else if (is256 && mme_p_idx_dot_t16_4096_.signal_count > 0) {
+                } else if ((is256 || is128) && mme_p_idx_dot_t16_4096_.signal_count > 0) {
                     for (int ti = 0; ti < 4; ++ti) if (want_4k_slot(ti))
-                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_t16_4096_, 4096u);
+                        pf.idx_mme_4096[ti] = build_pf_idx_mme(mme_p_idx_dot_t16_4096_, 4096u, /*split_2x=*/false,
+                                                               0, /*bf16_out=*/false, 16u);
                 }
                 // 8192-key double-buffered SRAM tiles (2x fewer tiles + 2x smaller BF16 SRAM traffic when BF16-out enabled!)
                 if (is_big && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) {
@@ -1720,12 +1722,12 @@ void Dsv41Engine::prepare_prefill_chunk(Prefill128Plans& pf, int chunk_T, bool n
                     for (int ti = 0; ti < n8k_slots; ++ti) if (want_8k_slot(ti))
                         pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_t16_8192_, 8192u, /*split_2x=*/false,
                                                                (is2048 && !share_idx_halves) ? (ti >> 1) : 0, /*bf16_out=*/false, 16u, false, share_idx_halves);
-                } else if (is256 && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) {
+                } else if ((is256 || is128) && use_pf_idx_bf16_out_ && mme_p_idx_dot_bf16_t16_8192_.signal_count > 0) {
                     pf.idx_mme_8k_bf16 = true;
                     for (int ti = 0; ti < n8k_slots; ++ti) if (want_8k_slot(ti))
                         pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_bf16_t16_8192_, 8192u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/true, 16u);
-                } else if (is256 && mme_p_idx_dot_t16_8192_.signal_count > 0) {
+                } else if ((is256 || is128) && mme_p_idx_dot_t16_8192_.signal_count > 0) {
                     for (int ti = 0; ti < n8k_slots; ++ti) if (want_8k_slot(ti))
                         pf.idx_mme_8192[ti] = build_pf_idx_mme(mme_p_idx_dot_t16_8192_, 8192u, /*split_2x=*/false,
                                                                0, /*bf16_out=*/false, 16u);

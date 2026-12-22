@@ -5439,6 +5439,39 @@ void test_post9_smart_dyn_k() {
     }
 }
 
+void test_issue5_p1_2_promote_park_guard() {
+    using namespace g2m;
+    const int cap = BorrowAndParkPolicy::dp_resume_slice_cap(32768);
+    check(cap == 16, "P1-2: dp_resume_slice_cap(32768) == 16");
+    check(LazyParkTable::kMaxSpecOvercommit == 6, "P1-2: LazyParkTable::kMaxSpecOvercommit invariant == 6");
+    // Negative gates
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(true, true, true, 60128, 60000, 32768),
+          "P1-2: single_dp=true must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, false, true, 60128, 60000, 32768),
+          "P1-2: host_kv_offload=false must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, false, 60128, 60000, 32768),
+          "P1-2: resumed_from_park=false must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 512, 0, 32768),
+          "P1-2: park_resume_pos=0 must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 512, 128, 32768),
+          "P1-2: park_resume_pos<256 must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 512, 254, 32768),
+          "P1-2: park_resume_pos=254 must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 60200, 60001, 32768),
+          "P1-2: odd park_resume_pos must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 60002, 60000, 32768),
+          "P1-2: delta=2 <= slice_cap must NOT promote");
+    check(!BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 60016, 60000, 32768),
+          "P1-2: delta=16 == slice_cap must NOT promote");
+    // Positive gates across 60K / 128K / 750K
+    check(BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 60018, 60000, 32768),
+          "P1-2: 60K delta=18 > slice_cap must promote");
+    check(BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 131200, 131072, 32768),
+          "P1-2: 128K delta=128 > slice_cap must promote");
+    check(BorrowAndParkPolicy::should_promote_multi_dp_park_to_dummy(false, true, true, 751038, 750000, 32768),
+          "P1-2: 750K delta=1038 > slice_cap must promote");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5477,6 +5510,7 @@ int main(int argc, char** argv) {
     test_phase9a_vision_client_hardening();
     test_post9_l5_host_kv_tree_relocate();
     test_post9_smart_dyn_k();
+    test_issue5_p1_2_promote_park_guard();
     std::printf("test_safety_guards summary: failures=%d\n", g_failures);
     return (g_failures == 0) ? 0 : 1;
 }
