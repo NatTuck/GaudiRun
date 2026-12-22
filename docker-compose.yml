@@ -48,6 +48,8 @@ services:
       HABANA_VISIBLE_MODULES: "${HABANA_VISIBLE_MODULES:-0,1,2,3,4,5,6,7}"
       HABANA_VISIBLE_DEVICES: "${HABANA_VISIBLE_DEVICES:-all}"
       G2M_API_KEY: "${G2M_API_KEY:-}"
+      G2M_DEFAULT_TEMPERATURE: "${G2M_DEFAULT_TEMPERATURE:-1.0}"
+      G2M_DEFAULT_TOP_P: "${G2M_DEFAULT_TOP_P:-1.0}"
       G2M_PREFIX_CACHE_MB: "${G2M_PREFIX_CACHE_MB:-32768}"
       G2M_PORT: "${G2M_PORT:-8080}"
     volumes:
@@ -125,7 +127,78 @@ services:
       - "--port"
       - "${VISION_PORT:-8091}"
       - "--cache-mb"
-      - "${VISION_CACHE_MB:-512}"
+      - "${VISION_CACHE_MB:-1024}"
       - "--core-groups"
       - "${VISION_CORE_GROUPS:-32-39,40-47,48-55,56-63,96-103,104-111,112-119,120-127}"
+    restart: unless-stopped
+
+  gaudirun-mistral5:
+    profiles:
+      - mistral5
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
+    image: gaudirun:latest
+    container_name: gaudirun-mistral5
+    runtime: habana
+    network_mode: host
+    ipc: host
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+      stack:
+        soft: 33554432
+        hard: 33554432
+    cap_add:
+      - SYS_NICE
+    environment:
+      HABANA_VISIBLE_MODULES: "${M5_MODULES:-0,1,2,3}"
+      HABANA_VISIBLE_DEVICES: "${HABANA_VISIBLE_DEVICES:-all}"
+      G2M_API_KEY: "${G2M_API_KEY:-}"
+      G2M_DEFAULT_TEMPERATURE: "${G2M_DEFAULT_TEMPERATURE:-1.0}"
+      G2M_DEFAULT_TOP_P: "${G2M_DEFAULT_TOP_P:-1.0}"
+    volumes:
+      - "${HOST_MODELS_DIR:-./models}:/models:ro"
+      - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"
+      - "${HOST_MME_DESCS_M5_DIR:-./mme_descs_m5}:/opt/gaudirun/mme_descs_m5:ro"
+      - "${HOST_PREFIX_CACHE_DIR:-/var/cache/g2m}:/var/cache/g2m"
+      - "/tmp:/tmp"
+    command:
+      - "--arch"
+      - "mistral5"
+      - "--modules"
+      - "${M5_MODULES:-0,1,2,3}"
+      - "--ckpt"
+      - "${M5_CKPT_DIR:-/models/Mistral-5-Nano}"
+      - "--weights"
+      - "${M5_WEIGHTS_FILE:-/weights/mistral5_nano.g2w}"
+      - "--mme-desc"
+      - "/opt/gaudirun/mme_descs_m5"
+      - "--scal-cfg"
+      - "/opt/gaudirun/tools/scal-g2m.json"
+      - "--tpc-dir"
+      - "/opt/gaudirun/tpc"
+      - "--host"
+      - "${G2M_HOST:-0.0.0.0}"
+      - "--port"
+      - "${M5_PORT:-8082}"
+      - "--model-name"
+      - "${M5_MODEL_NAME:-Mistral-5-Nano}"
+      - "--profile"
+      - "${M5_PROFILE:-interactive}"
+      - "--max-seq-len"
+      - "${M5_MAX_SEQ_LEN:-131072}"
+      - "--prefix-cache-mb"
+      - "${M5_PREFIX_CACHE_MB:-16384}"
+      - "--vision-endpoint"
+      - "${M5_VISION_ENDPOINT:-hpu:///weights/vision/mistral5_vision.bin}"
+      - "--shutdown-timeout-sec"
+      - "30"
     restart: unless-stopped

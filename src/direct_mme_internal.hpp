@@ -3,7 +3,7 @@
 // direct_mme.cpp, direct_mme_emit.cpp, and direct_mme_submit.cpp.
 // Direct Gaudi2 MME + TPC + SRAM runtime via Synapse's SCAL instance + Tier-2 SM2<->SM3 HCL bridge.
 #include "g2m/direct_mme.hpp"
-#include "g2m/phase4a_control_laws.hpp"
+#include "g2m/scal_ring.hpp"
 
 #include <hlthunk.h>
 #include <synapse_api.h>
@@ -23,11 +23,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <elf.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <stdexcept>
 #include <thread>
@@ -250,6 +252,28 @@ struct DirectRuntime::Impl {
     scal_pool_handle_t hbm_pool = nullptr;
     struct PoolUse { std::atomic<uint64_t> code{0}; uint64_t meta = 0; uint32_t plans = 0; };
     std::shared_ptr<PoolUse> pool_use = std::make_shared<PoolUse>();
+    std::shared_ptr<DirectCodePoolAllocator> code_pool_alloc = std::make_shared<DirectCodePoolAllocator>();
+    struct InflightChainRec {
+        uint32_t credits = 0;
+        std::vector<DirectPlan*> plans;
+    };
+    std::deque<InflightChainRec> inflight_chains;
+    void release_inflight_chains_for_credits(uint64_t drained_credits) noexcept {
+        uint64_t rem = drained_credits;
+        while (rem > 0ull && !inflight_chains.empty()) {
+            auto& front = inflight_chains.front();
+            if (rem >= front.credits) {
+                rem -= front.credits;
+                for (DirectPlan* pl : front.plans) {
+                    if (pl) pl->unpin_inflight();
+                }
+                inflight_chains.pop_front();
+            } else {
+                front.credits -= static_cast<uint32_t>(rem);
+                rem = 0ull;
+            }
+        }
+    }
     scal_pool_handle_t bin_pool = nullptr;
     scal_buffer_handle_t cmd_buf = nullptr;
     void* commands = nullptr;
@@ -298,6 +322,7 @@ struct DirectRuntime::Impl {
     std::array<uint8_t, 2048> mon_wr{};
     bool mon_rearm_only = true;
 
+    std::mutex isa_mu;
     std::map<std::string, uint64_t> isa_cache;
     std::unordered_map<uint64_t, std::string> isa_names;
     // Phase 8 W0.1: Opt-in zero-fence 50 MHz hardware timestamp profiler (null when disabled -> 0 alloc, 0 overhead).
@@ -378,6 +403,12 @@ struct DirectRuntime::Impl {
     size_t pdma_f63_cap = 0;
 
     ~Impl() {
+        while (!inflight_chains.empty()) {
+            for (DirectPlan* pl : inflight_chains.front().plans) {
+                if (pl) pl->unpin_inflight();
+            }
+            inflight_chains.pop_front();
+        }
         if (tick_prof && tick_prof->dev_addr) {
             synDeviceFree(dev_id, tick_prof->dev_addr, 0);
             tick_prof->dev_addr = 0;
@@ -618,6 +649,7 @@ struct DirectRuntime::Impl {
         if (*host_counter >= target_abs) return;
         const auto t_start = std::chrono::steady_clock::now();
         const auto spin_end = t_start + std::chrono::milliseconds(opt.spin_wait ? 50 : 0);
+        const auto yield_end = spin_end + std::chrono::milliseconds(2);
         const auto deadline = t_start + std::chrono::microseconds(timeout_us);
         for (uint32_t it = 0; *host_counter < target_abs; ++it) {
             if ((it & 255u) == 255u) {
@@ -632,8 +664,12 @@ struct DirectRuntime::Impl {
                                              ", timeout_us=" + std::to_string(timeout_us) +
                                              (tag ? (std::string(", tag=") + tag) : std::string()) + ")");
                 }
+                if (now >= yield_end) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(2));
+                    continue;
+                }
                 if (now >= spin_end) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    std::this_thread::yield();
                     continue;
                 }
             }
@@ -870,6 +906,7 @@ struct DirectDynMmeSet::Impl {
     uint32_t ecb_used = 0;
     size_t code_used = 0;
     std::shared_ptr<DirectRuntime::Impl::PoolUse> pool_use;
+    std::shared_ptr<DirectCodePoolAllocator> code_pool_alloc;
     alignas(64) char prog_buf[2][8192];
     std::vector<DiffSlot> diff_ht = std::vector<DiffSlot>(1024);
     size_t diff_cnt = 0;
@@ -883,6 +920,9 @@ struct DirectDynMmeSet::Impl {
     Impl(DirectRuntime& r, uint32_t num_stages, uint32_t max_e, size_t max_c)
         : rt(r), stages(num_stages), max_ecbs(max_e), max_code_bytes(max_c ? ((max_c + 255) & ~size_t(255)) : 0u) {
         auto& s = rt.impl();
+        if (max_code_bytes > 0 && s.code_pool_alloc) {
+            (void)s.code_pool_alloc->ensure_headroom(max_code_bytes);
+        }
         const int rc_h = scal_allocate_aligned_buffer(s.host_pool, size_t(max_ecbs) * 512, 256, &meta_buf);
         const int rc_d = (rc_h || max_code_bytes == 0)
                              ? 0
@@ -898,7 +938,11 @@ struct DirectDynMmeSet::Impl {
         meta_core = mi.core_address;
         code_dev = code_buf ? ci.device_address : 0ull;
         pool_use = s.pool_use;
-        if (max_code_bytes > 0) pool_use->code.fetch_add(max_code_bytes, std::memory_order_relaxed);
+        code_pool_alloc = s.code_pool_alloc;
+        if (max_code_bytes > 0) {
+            pool_use->code.fetch_add(max_code_bytes, std::memory_order_relaxed);
+            if (code_pool_alloc) code_pool_alloc->on_alloc(max_code_bytes, /*is_plan=*/false);
+        }
         pool_use->meta += size_t(max_ecbs) * 512;
         std::memset(meta_host, 0, size_t(max_ecbs) * 512);
         for (uint32_t slot = 0; slot < max_ecbs; ++slot) {
@@ -933,6 +977,9 @@ struct DirectDynMmeSet::Impl {
             for (uint32_t sl : dev_tick_slots) {
                 if (sl < tick_prof->static_meta.size()) tick_prof->static_meta[sl].alive = false;
             }
+        }
+        if (code_pool_alloc && max_code_bytes > 0) {
+            code_pool_alloc->on_free(max_code_bytes, /*is_plan=*/false);
         }
         if (pool_use) {
             pool_use->code.fetch_sub(max_code_bytes, std::memory_order_relaxed);
@@ -1014,12 +1061,16 @@ struct DirectPlan::Impl {
     struct PatchLoc {
         uint32_t stage = 0, chunk = 0, engine = 0, off_lo = 0, off_hi = 0;
         uint64_t init_addr = 0;
+        // Per-descriptor relative byte offset of a synthesized MmeDesc (0 for
+        // dump-loaded / hand-built descriptors). patch_addr() writes addr + addend
+        // so one template stays reusable at any caller-supplied base address.
+        uint64_t addend = 0;
     };
     struct SrfPatchLoc {
         uint32_t stage = 0, chunk = 0, engine = 0, off = 0;
     };
     struct TickLoc {
-        uint32_t chunk = 0, engine = 0, off = 0;
+        uint32_t stage = 0, chunk = 0, engine = 0, off = 0;
         bool is_end = false;
     };
     struct Stage {
@@ -1060,6 +1111,12 @@ struct DirectPlan::Impl {
     std::vector<Stage> stages;
     std::map<int, std::vector<PatchLoc>> patches;
     std::map<int, std::vector<SrfPatchLoc>> srf_patches;
+    // P2-C: O(1) flat mirror of patches/srf_patches for tags in [0, kFastPatchTagLimit).
+    // Built once at the end of prepare(); every in-range map entry is replicated here so a
+    // missing/empty fast slot is authoritative (no map lookup needed on the hot patch path).
+    static constexpr int kFastPatchTagLimit = 256;
+    std::vector<std::vector<PatchLoc>> patches_fast;
+    std::vector<std::vector<SrfPatchLoc>> srf_patches_fast;
     uint32_t max_sob_used = 0;
     uint32_t host_credits = 0;
     uint32_t dyn_host_credits = 0;
@@ -1072,6 +1129,12 @@ struct DirectPlan::Impl {
     uint32_t next_tpc_mon_f2 = kTpcMonF2Base;
     uint32_t mme_chunk_limit = 9;
     bool mme_stage_break = false;
+    bool tpc_merge = false;
+    int tpc_merge_stage = -1;
+    bool tpc_lean = false;
+    bool mme_merge = false;
+    int mme_merge_stage = -1;
+    int32_t mme_merge_last_tick_stage = -1;
     int next_opt_id = -1;
     int next_dyn_wait = -1;
     uint64_t opt_mask = ~uint64_t(0);
@@ -1114,6 +1177,8 @@ struct DirectPlan::Impl {
     explicit Impl(DirectRuntime& r, uint32_t /*init_mon*/) : rt(r) {}
     uint64_t code_bytes = 0, meta_bytes = 0;
     std::shared_ptr<DirectRuntime::Impl::PoolUse> pool_use;
+    std::shared_ptr<DirectCodePoolAllocator> code_pool_alloc;
+    std::atomic<uint32_t> in_flight_pins{0};
     std::string prof_tag;
     std::shared_ptr<DirectRuntime::Impl::TickProfState> tick_prof;
     std::vector<uint32_t> owned_tick_slots;
@@ -1122,8 +1187,10 @@ struct DirectPlan::Impl {
         for (auto& st : stages) {
             if (st.tick_slot < 0 || st.tick_locs.empty()) continue;
             for (const auto& loc : st.tick_locs) {
-                if (loc.chunk >= st.ecbs.size() || loc.engine >= st.ecbs[loc.chunk].engine_offsets.size()) continue;
-                auto& ecb = st.ecbs[loc.chunk];
+                if (loc.stage >= stages.size()) continue;
+                auto& target_st = stages[loc.stage];
+                if (loc.chunk >= target_st.ecbs.size() || loc.engine >= target_st.ecbs[loc.chunk].engine_offsets.size()) continue;
+                auto& ecb = target_st.ecbs[loc.chunk];
                 const uint64_t addr = loc.is_end ? tick_prof->end_addr(uint32_t(st.tick_slot), loc.engine)
                                                  : tick_prof->start_addr(uint32_t(st.tick_slot), loc.engine);
                 const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
@@ -1137,11 +1204,19 @@ struct DirectPlan::Impl {
         }
     }
     ~Impl() {
+        const uint32_t pins = in_flight_pins.load(std::memory_order_acquire);
+        if (pins > 0u) {
+            std::fprintf(stderr, "[direct_mme][BUG] destroying in-flight DirectPlan (pins=%u, tag=%s)\n",
+                         pins, prof_tag.c_str());
+        }
         if (tick_prof) {
             tick_prof->rebound_restorers.erase(this);
             for (uint32_t sl : owned_tick_slots) {
                 if (sl < tick_prof->static_meta.size()) tick_prof->static_meta[sl].alive = false;
             }
+        }
+        if (code_pool_alloc && code_bytes > 0) {
+            code_pool_alloc->on_free(code_bytes, /*is_plan=*/true);
         }
         if (pool_use) {
             pool_use->code.fetch_sub(code_bytes, std::memory_order_relaxed);
@@ -1154,6 +1229,41 @@ struct DirectPlan::Impl {
 };
 
 namespace direct_detail {
+
+inline bool is_sob_reachable_from_stage(const DirectPlan::Impl& p, size_t from_stage, int target_sob) {
+    if (from_stage >= p.stages.size() || target_sob < 0) return false;
+    std::unordered_set<int> reach;
+    auto add_sigs = [&](const DirectPlan::Impl::Stage& st) {
+        if (st.sig_sob_rel >= 0) reach.insert(st.sig_sob_rel);
+        for (const auto& se : st.sig_events) {
+            if (se.sob_rel >= 0) reach.insert(se.sob_rel);
+        }
+    };
+    add_sigs(p.stages[from_stage]);
+    for (size_t k = from_stage + 1u; k < p.stages.size(); ++k) {
+        const auto& st_k = p.stages[k];
+        if (st_k.wait_sob >= 0 && reach.count(st_k.wait_sob) > 0u) {
+            add_sigs(st_k);
+        }
+    }
+    return reach.count(target_sob) > 0u;
+}
+
+inline bool is_merge_causal_safe(const DirectPlan::Impl& p, int merge_stage, uint32_t group,
+                                 int wait_sob, uint32_t st_fence) {
+    if (merge_stage < 0 || size_t(merge_stage) >= p.stages.size()) return false;
+    if (wait_sob < 0) return true;
+    for (size_t k = size_t(merge_stage); k < p.stages.size(); ++k) {
+        const auto& sk = p.stages[k];
+        if (sk.group != group) continue;
+        if (sk.wait_sob >= 0 && sk.fence_id == st_fence) {
+            if (sk.wait_sob != wait_sob && !is_sob_reachable_from_stage(p, k, wait_sob)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 inline void emit_sob_resets(DirectRuntime::Impl& s, const DirectPlan::Impl& p) {
     const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;

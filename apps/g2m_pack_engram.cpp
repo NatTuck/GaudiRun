@@ -119,11 +119,47 @@ bool open_src_shard(const std::string& ckpt_dir, const nlohmann::json& wm, uint3
         out.fd = -1;
         return false;
     }
-    const auto j = nlohmann::json::parse(hstr);
-    const uint64_t base = 8 + hlen;
-    out.w_off = base + j.at(wkey).at("data_offsets").at(0).get<uint64_t>();
-    out.s_off = base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
-    out.rows = j.at(wkey).at("shape").at(0).get<uint64_t>();
+    try {
+        const auto j = nlohmann::json::parse(hstr);
+        const uint64_t base = 8 + hlen;
+        const auto& wt = j.at(wkey);
+        const auto& st_t = j.at(skey);
+        const auto& wshape = wt.at("shape");
+        if (!wshape.is_array() || wshape.size() != 2 || wshape.at(1).get<uint64_t>() != 256ull) {
+            err = "unexpected weight shape for " + wkey + " (expected [rows, 256])";
+            ::close(out.fd);
+            out.fd = -1;
+            return false;
+        }
+        out.rows = wshape.at(0).get<uint64_t>();
+        if (out.rows == 0) {
+            err = "zero rows for " + wkey;
+            ::close(out.fd);
+            out.fd = -1;
+            return false;
+        }
+        const uint64_t w_rel0 = wt.at("data_offsets").at(0).get<uint64_t>();
+        const uint64_t w_rel1 = wt.at("data_offsets").at(1).get<uint64_t>();
+        const uint64_t s_rel0 = st_t.at("data_offsets").at(0).get<uint64_t>();
+        const uint64_t s_rel1 = st_t.at("data_offsets").at(1).get<uint64_t>();
+        if (w_rel1 < w_rel0 || s_rel1 < s_rel0 ||
+            w_rel1 > out.file_size || base > out.file_size - w_rel1 ||
+            s_rel1 > out.file_size || base > out.file_size - s_rel1 ||
+            (w_rel1 - w_rel0) / 256ull < out.rows ||
+            (s_rel1 - s_rel0) / 8ull < out.rows) {
+            err = "out-of-bounds or truncated data_offsets for layer " + std::to_string(lid) + " in " + out.path;
+            ::close(out.fd);
+            out.fd = -1;
+            return false;
+        }
+        out.w_off = base + w_rel0;
+        out.s_off = base + s_rel0;
+    } catch (const std::exception& e) {
+        err = "invalid safetensors header JSON in " + out.path + ": " + e.what();
+        ::close(out.fd);
+        out.fd = -1;
+        return false;
+    }
     if (expected_rows != 0 && out.rows != expected_rows) {
         err = "row count mismatch for layer " + std::to_string(lid) + ": shard=" + std::to_string(out.rows) +
               " meta=" + std::to_string(expected_rows);
@@ -145,14 +181,46 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--ckpt" && i + 1 < argc) ckpt_dir = argv[++i];
-        else if (a == "--engram-meta" && i + 1 < argc) meta_path = argv[++i];
-        else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
-        else if (a == "--layout" && i + 1 < argc) layout_str = argv[++i];
-        else if (a == "--verify" && i + 1 < argc) verify_n = std::strtoull(argv[++i], nullptr, 10);
-        else if (a == "-h" || a == "--help") {
+        auto need = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: %s requires a value\n", flag);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (a == "--ckpt") {
+            const char* v = need("--ckpt");
+            if (!v) return 2;
+            ckpt_dir = v;
+        } else if (a == "--engram-meta") {
+            const char* v = need("--engram-meta");
+            if (!v) return 2;
+            meta_path = v;
+        } else if (a == "--out") {
+            const char* v = need("--out");
+            if (!v) return 2;
+            out_path = v;
+        } else if (a == "--layout") {
+            const char* v = need("--layout");
+            if (!v) return 2;
+            layout_str = v;
+        } else if (a == "--verify") {
+            const char* v = need("--verify");
+            if (!v) return 2;
+            errno = 0;
+            char* endp = nullptr;
+            const unsigned long long n = std::strtoull(v, &endp, 10);
+            if (errno == ERANGE || endp == v || *endp != '\0') {
+                std::fprintf(stderr, "FATAL: invalid --verify '%s'\n", v);
+                return 2;
+            }
+            verify_n = uint64_t(n);
+        } else if (a == "-h" || a == "--help") {
             std::printf("Usage: %s --ckpt DIR --engram-meta PATH --out PATH [--layout dense264|block4k] [--verify N]\n", argv[0]);
             return 0;
+        } else {
+            std::fprintf(stderr, "FATAL: unknown option '%s'\n", a.c_str());
+            return 2;
         }
     }
     if (out_path.empty()) {
@@ -182,7 +250,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     nlohmann::json idx_j;
-    idx_f >> idx_j;
+    try {
+        idx_f >> idx_j;
+        if (!idx_j.is_object() || !idx_j.contains("weight_map") || !idx_j["weight_map"].is_object()) {
+            std::fprintf(stderr, "FATAL: invalid model.safetensors.index.json in %s (missing weight_map object)\n",
+                         ckpt_dir.c_str());
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FATAL: failed parsing model.safetensors.index.json: %s\n", e.what());
+        return 1;
+    }
     const auto& wm = idx_j.at("weight_map");
 
     SrcShard src[2];
@@ -211,10 +289,11 @@ int main(int argc, char** argv) {
     hdr.src_file_size[0] = src[0].file_size;
     hdr.src_file_size[1] = src[1].file_size;
 
-    const std::string tmp_path = out_path + ".tmp";
+    const std::string tmp_path = out_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
     const int ofd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (ofd < 0) {
         std::fprintf(stderr, "FATAL: cannot create %s: %s\n", tmp_path.c_str(), std::strerror(errno));
+        for (int i = 0; i < 2; ++i) ::close(src[i].fd);
         return 1;
     }
 
@@ -330,7 +409,11 @@ int main(int argc, char** argv) {
     }
 
     if (::fsync(ofd) != 0) {
-        std::fprintf(stderr, "WARNING: fsync failed (%s)\n", std::strerror(errno));
+        std::fprintf(stderr, "FATAL: fsync failed on %s: %s\n", tmp_path.c_str(), std::strerror(errno));
+        ::close(ofd);
+        for (int i = 0; i < 2; ++i) ::close(src[i].fd);
+        (void)::unlink(tmp_path.c_str());
+        return 1;
     }
     ::close(ofd);
     for (int i = 0; i < 2; ++i) ::close(src[i].fd);
@@ -338,7 +421,17 @@ int main(int argc, char** argv) {
     if (::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
         std::fprintf(stderr, "FATAL: rename %s -> %s failed: %s\n",
                      tmp_path.c_str(), out_path.c_str(), std::strerror(errno));
+        (void)::unlink(tmp_path.c_str());
         return 1;
+    }
+    {
+        const size_t slash = out_path.rfind('/');
+        const std::string parent_dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : out_path.substr(0, slash));
+        const int dfd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            (void)::fsync(dfd);
+            ::close(dfd);
+        }
     }
     const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     std::printf("[pack] DONE: %s (%.2f GiB, %.1fs)\n", out_path.c_str(), double(total_file_bytes) / double(1ull << 30), tot_s);

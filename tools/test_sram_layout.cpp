@@ -1,4 +1,5 @@
 #include "g2m/prompt_lookup.hpp"
+#include "g2m/serving_control_laws.hpp"
 #include "g2m/spec_sampling.hpp"
 #include "g2m/sram_layout.hpp"
 
@@ -650,6 +651,195 @@ void test_tree2_leviathan_distribution_invariance() {
     std::printf("[test_tree2_leviathan] PASS: 100k draws L1_err=%.5f max_err=%.5f b_wins=%d\n", l1_err, max_err, b_wins);
 }
 
+void test_spec_batch_hysteresis_v2() {
+    g2m::SpecBatchHysteresis h;
+    // B=1..4 -> gamma=3
+    for (int B = 1; B <= 4; ++B) {
+        if (h.select_gamma(B, 1024) != 3) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: expected gamma=3 for B=" + std::to_string(B));
+        }
+    }
+    // MagicDec B=5 at pos >= 16384 -> gamma=3
+    if (h.select_gamma(5, 16384) != 3) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: expected gamma=3 for B=5 @ pos=16384");
+    }
+    // B=5..8 at default high accept rate -> gamma=1 (reusing T=16 verify chain)
+    for (int B = 5; B <= 8; ++B) {
+        if (h.select_gamma(B, 1024) != 1) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: expected gamma=1 for B=" + std::to_string(B));
+        }
+    }
+    // Deadband check: rate=0.44 stays enabled (0.40 exit threshold)
+    h.reset();
+    for (int i = 0; i < 30; ++i) h.record_accept_v2(1.44, 0.44, 1);
+    if (!h.gamma1_enabled || h.select_gamma(6, 1024) != 1) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: rate=0.44 should stay enabled in deadband!");
+    }
+    // Drop below 0.40 -> disabled
+    for (int i = 0; i < 30; ++i) h.record_accept_v2(1.30, 0.30, 1);
+    if (h.gamma1_enabled || h.select_gamma(6, 1024) != 0) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: rate=0.30 should disable gamma=1!");
+    }
+    // Deadband check: rate=0.46 stays disabled (0.50 re-enter threshold)
+    for (int i = 0; i < 30; ++i) h.record_accept_v2(1.46, 0.46, 1);
+    if (h.gamma1_enabled || h.select_gamma(6, 1024) != 0) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: rate=0.46 should stay disabled in deadband!");
+    }
+    // Recover >= 0.50 -> re-enabled
+    for (int i = 0; i < 30; ++i) h.record_accept_v2(1.60, 0.60, 1);
+    if (!h.gamma1_enabled || h.select_gamma(6, 1024) != 1) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: rate=0.60 should re-enable gamma=1!");
+    }
+    // Immediate scale-out on B=9 -> 0, then 8-step cooldown before scale-in
+    h.reset();
+    if (h.select_gamma(9, 1024) != 0) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: B=9 must scale out immediately to 0!");
+    }
+    for (int step = 1; step < 8; ++step) {
+        if (h.select_gamma(4, 1024) != 0) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: cooldown ended early at step " + std::to_string(step));
+        }
+    }
+    if (h.select_gamma(4, 1024) != 3) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: expected gamma=3 after 8-step cooldown!");
+    }
+    // Low-accept bypass & probe recovery (gamma=3)
+    h.reset();
+    for (int i = 0; i < 5; ++i) h.record_accept_v2(1.10, 0.05, 3);
+    if (h.bypass_remaining != g2m::SpecBatchHysteresis::kBypassProbeSteps) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: expected low-accept bypass triggered!");
+    }
+    for (int i = 0; i < g2m::SpecBatchHysteresis::kBypassProbeSteps; ++i) {
+        if (h.select_gamma(1, 1024) != 0) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: expected 0 during bypass window!");
+        }
+    }
+    if (h.select_gamma(1, 1024) != 3) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: expected probe step returning 3!");
+    }
+    h.record_accept_v2(2.60, 0.65, 3);
+    if (h.in_probe || h.bypass_remaining != 0) {
+        throw std::runtime_error("test_spec_batch_hysteresis_v2: expected probe recovery on high accept!");
+    }
+    // Wave P5.4: topology-aware configure_for_tp(1) & configure_for_tp(4)
+    {
+        g2m::SpecBatchHysteresis h1;
+        h1.configure_for_tp(1);
+        if (h1.select_gamma(1, 1024) != 3) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=1 B=1 should use gamma=3");
+        }
+        if (h1.select_gamma(2, 1024) != 0 || h1.select_gamma(4, 1024) != 0 || h1.select_gamma(8, 1024) != 0) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=1 B>=2 should use gamma=0");
+        }
+        g2m::SpecBatchHysteresis h4;
+        h4.configure_for_tp(4);
+        for (int b = 1; b <= 5; ++b) {
+            if (h4.select_gamma(b, 1024) != 3) {
+                throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=1..5 should use gamma=3");
+            }
+        }
+        if (h4.select_gamma(8, 1024) != 0) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 short-ctx should default to gamma=0");
+        }
+        if (h4.select_gamma(8, 16384) != 1) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 long-ctx should use gamma=1");
+        }
+        for (int i = 0; i < 8; ++i) h4.record_accept_v2(1.92, 0.92, 1);
+        if (h4.select_gamma(8, 1024) != 1) {
+            throw std::runtime_error("test_spec_batch_hysteresis_v2: TP=4 B=8 acc>=0.90 should enable gamma=1");
+        }
+    }
+    std::printf("[test_spec_batch_hysteresis_v2] PASS: B=1..8 gamma={0,1,3}, deadband, 8-step cooldown, probe recovery, configure_for_tp\n");
+}
+
+void test_leviathan_linear_chain_invariance() {
+    // Verify 3-draft linear chain lossless Leviathan recovers exact target p(tok0) AND p(tok1 | tok0 accepted)
+    // for BOTH mismatched stochastic proposal q_dists AND deterministic Dirac proposal (q_dists == nullptr).
+    constexpr size_t kV = 6;
+    constexpr float kTemp = 0.8f;
+    const std::array<float, kV> l0 = {1.8f, 1.3f, 0.9f, 0.4f, -0.2f, -0.8f};
+    const std::array<float, kV> l1 = {0.5f, 1.9f, 1.1f, 0.3f, -0.1f, -0.5f};
+    const std::array<float, kV> l2 = {1.0f, 0.8f, 1.7f, 0.6f, -0.4f, -0.9f};
+    const std::array<float, kV> l3 = {1.4f, 1.2f, 0.5f, 0.7f,  0.0f, -0.6f};
+    const float* const target_rows[4] = {l0.data(), l1.data(), l2.data(), l3.data()};
+
+    auto exact_probs = [](const std::array<float, kV>& lg) {
+        std::array<double, kV> p{};
+        double mx = lg[0];
+        for (size_t i = 1; i < kV; ++i) mx = std::max(mx, double(lg[i]));
+        double s = 0.0;
+        for (size_t i = 0; i < kV; ++i) { p[i] = std::exp((double(lg[i]) - mx) / double(kTemp)); s += p[i]; }
+        for (size_t i = 0; i < kV; ++i) p[i] /= s;
+        return p;
+    };
+    const auto p0 = exact_probs(l0);
+    const auto p1 = exact_probs(l1);
+
+    auto make_q = [](const std::array<double, kV>& qv) {
+        std::vector<std::pair<float, int32_t>> raw;
+        for (size_t i = 0; i < kV; ++i) raw.emplace_back(float(qv[i]), int32_t(i));
+        g2m::DraftSparseDist d;
+        d.build_from_filtered(raw, 1.0, raw.size());
+        return d;
+    };
+    const std::array<double, kV> q0v = {0.42, 0.25, 0.14, 0.09, 0.06, 0.04};
+    const std::array<double, kV> q1v = {0.10, 0.45, 0.20, 0.12, 0.08, 0.05};
+    const std::array<double, kV> q2v = {0.15, 0.15, 0.40, 0.15, 0.10, 0.05};
+    const g2m::DraftSparseDist q_dists[3] = {make_q(q0v), make_q(q1v), make_q(q2v)};
+
+    constexpr int kDraws = 100000;
+    auto sample_q = [&](const std::array<double, kV>& qv, std::mt19937_64& rng) -> int32_t {
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double u = u01(rng);
+        for (size_t i = 0; i < kV; ++i) { u -= qv[i]; if (u <= 0.0) return int32_t(i); }
+        return int32_t(kV - 1);
+    };
+
+    auto run_mode = [&](bool use_q) -> double {
+        std::mt19937_64 q_rng(13372026ull);
+        std::mt19937_64 v_rng(73316202ull);
+        std::array<int, kV> c0{}, c1{};
+        int n1 = 0;
+        double sum_emitted = 0.0;
+        std::vector<int32_t> out;
+        for (int d = 0; d < kDraws; ++d) {
+            const int32_t drafts[3] = {
+                use_q ? sample_q(q0v, q_rng) : 0,
+                use_q ? sample_q(q1v, q_rng) : 1,
+                use_q ? sample_q(q2v, q_rng) : 2,
+            };
+            const uint32_t em = g2m::leviathan_verify_linear_chain(
+                target_rows, kV, drafts, 3u, use_q ? q_dists : nullptr, kTemp, 0, 1.0f, v_rng, out);
+            if (em == 0 || em != out.size() || em > 4u) {
+                throw std::runtime_error("test_leviathan_linear_chain: invalid emitted count!");
+            }
+            sum_emitted += double(em);
+            c0[size_t(out[0])] += 1;
+            if (em >= 2u) { c1[size_t(out[1])] += 1; ++n1; }
+        }
+        double l1_0 = 0.0, mx_0 = 0.0, l1_1 = 0.0, mx_1 = 0.0;
+        for (size_t i = 0; i < kV; ++i) {
+            const double e0 = std::abs(double(c0[i]) / double(kDraws) - p0[i]);
+            l1_0 += e0; mx_0 = std::max(mx_0, e0);
+            const double e1 = std::abs(double(c1[i]) / double(std::max(1, n1)) - p1[i]);
+            l1_1 += e1; mx_1 = std::max(mx_1, e1);
+        }
+        if (mx_0 > 0.01 || l1_0 > 0.025 || mx_1 > 0.012 || l1_1 > 0.03) {
+            throw std::runtime_error(std::string("test_leviathan_linear_chain: distribution diverged (use_q=") +
+                                     (use_q ? "1" : "0") + ")");
+        }
+        std::printf("[test_leviathan_linear_chain] use_q=%d PASS: mean_emitted=%.3f t0(L1=%.5f max=%.5f) t1(n=%d L1=%.5f max=%.5f)\n",
+                    use_q ? 1 : 0, sum_emitted / double(kDraws), l1_0, mx_0, n1, l1_1, mx_1);
+        return sum_emitted / double(kDraws);
+    };
+
+    const double em_dirac = run_mode(false);
+    const double em_stoch = run_mode(true);
+    if (em_stoch <= em_dirac) {
+        throw std::runtime_error("test_leviathan_linear_chain: expected stochastic q_dists to beat Dirac argmax!");
+    }
+}
+
 void audit_paged_idx_tiles() {
     // Phase 4A W3 (ICD-1 / RFC §5.2): Verify paged 544 KiB frame geometry + 32-bit AGU ceiling
     // and ensure paged idx_mme / cand_pack SRAM layouts remain strictly within Gaudi2 48 MiB SRAM!
@@ -860,6 +1050,119 @@ void audit_phase6_w1_pingpong_and_oproj() {
     }
 }
 
+void audit_m5_rolling_sram_moe() {
+    constexpr uint64_t kLatent = 768ull;
+    const double mib = double(1ull << 20);
+    struct Case { uint32_t tp; uint64_t mi_loc; uint64_t W; const char* tag; };
+    const Case cases[] = {
+        {1u, 4096ull, 3u, "m5_sram_tp1"},   // 3 * 6.00 MiB * 2 = 36.00 MiB
+        {2u, 2048ull, 6u, "m5_sram_tp2"},   // 6 * 3.00 MiB * 2 = 36.00 MiB
+        {4u, 1024ull, 12u, "m5_sram_tp4"},  // 12 * 1.50 MiB * 2 = 36.00 MiB
+    };
+    for (const auto& c : cases) {
+        const uint64_t slot_b = c.mi_loc * kLatent * 2ull;  // W1 & W2 have identical BF16 size!
+        const uint64_t bank_b = c.W * slot_b;
+        g2m::SramBumpAllocator sram;
+        sram.alloc(std::string(c.tag) + "_bank0", bank_b, 4096ull);
+        sram.alloc(std::string(c.tag) + "_bank1", bank_b, 4096ull);
+        sram.assert_no_overlap(c.tag);
+        if (sram.peak() != (36ull << 20)) {
+            throw std::runtime_error(std::string("audit_m5_rolling_sram_moe: unexpected peak for ") + c.tag);
+        }
+        std::printf("[sram_audit] %s (TP=%u, W=%llu, slot=%.2f MiB): peak=%.2f / 48.00 MiB\n",
+                    c.tag, c.tp, static_cast<unsigned long long>(c.W),
+                    double(slot_b) / mib, double(sram.peak()) / mib);
+    }
+    // Negative overflow test: TP=1 W=5 * 6 MiB * 2 = 60 MiB > 48 MiB must throw
+    bool caught = false;
+    try {
+        g2m::SramBumpAllocator sram;
+        sram.alloc("m5_ovf_bank0", 5ull * 4096ull * kLatent * 2ull, 4096ull);
+        sram.alloc("m5_ovf_bank1", 5ull * 4096ull * kLatent * 2ull, 4096ull);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    if (!caught) {
+        throw std::runtime_error("audit_m5_rolling_sram_moe: overflow guard did not trigger for 60 MiB!");
+    }
+}
+
+void audit_m5_gdp_wy_sram() {
+    const double mib = double(1ull << 20);
+    struct Case { uint32_t tp; uint32_t h_loc; uint32_t T; const char* tag; };
+    const Case cases[] = {
+        {1u, 24u, 128u, "m5_wy_tp1_t128"},
+        {1u, 24u, 512u, "m5_wy_tp1_t512"},
+        {2u, 12u, 128u, "m5_wy_tp2_t128"},
+        {2u, 12u, 512u, "m5_wy_tp2_t512"},
+        {4u, 6u,  128u, "m5_wy_tp4_t128"},
+        {4u, 6u,  512u, "m5_wy_tp4_t512"},
+    };
+    for (const auto& c : cases) {
+        const uint64_t b_tot = uint64_t(c.T / 16u) * uint64_t(c.h_loc);
+        const uint64_t h = uint64_t(c.h_loc);
+        const uint64_t w_bytes = b_tot * 12288ull;
+        const uint64_t blk_bytes = b_tot * 3072ull;
+        if (4ull * blk_bytes != w_bytes) {
+            throw std::runtime_error(std::string(c.tag) + ": tinv_blk partition mismatch");
+        }
+        g2m::SramBumpAllocator sram;
+        sram.alloc("wy_g_beta_f32",  b_tot * 768ull,   4096ull);
+        sram.alloc("wy_q_gam_bf16",  b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_m_qk_bf16",   b_tot * 1536ull,  4096ull);
+        sram.alloc("wy_w_bf16",      w_bytes,          4096ull);
+        sram.alloc("wy_u0_f32",      b_tot * 12288ull, 4096ull);
+        sram.alloc("wy_u_t_bf16",    b_tot * 6144ull,  4096ull);
+        sram.alloc("wy_y_inter_f32", b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_k_end_bf16",  b_tot * 12288ull, 4096ull);
+        sram.alloc("wy_y_intra_f32", b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_s_f32_0",     h * 32768ull,     4096ull);
+        sram.alloc("wy_s_f32_1",     h * 32768ull,     4096ull);
+        sram.alloc("wy_s_bf16",      h * 16384ull,     4096ull);
+        sram.alloc("wy_p_f32",       h * 12288ull,     4096ull);
+        sram.alloc("wy_ds_f32",      h * 32768ull,     4096ull);
+        sram.assert_no_overlap(c.tag);
+        if (sram.peak() > kSramBudgetW2) {
+            throw std::runtime_error(std::string(c.tag) + ": WY SRAM peak exceeds 45.50 MiB");
+        }
+        const uint64_t mat_bytes = b_tot * 4608ull;
+        if (5ull * mat_bytes > 2ull * w_bytes ||
+            mat_bytes > b_tot * 6144ull ||
+            uint64_t(c.T / 16u) * 8192ull > b_tot * 4096ull) {
+            throw std::runtime_error(std::string(c.tag) + ": Variant S overlay bounds exceeded");
+        }
+        std::printf("[sram_audit] %s (TP=%u, H=%u, T=%u, B_tot=%llu): peak=%.4f / 45.50 MiB\n",
+                    c.tag, c.tp, c.h_loc, c.T, static_cast<unsigned long long>(b_tot),
+                    double(sram.peak()) / mib);
+    }
+    // Negative overflow test: H_loc=32, T=512 (B_tot=1024) exceeds 48 MiB physical SRAM
+    bool caught = false;
+    try {
+        const uint64_t b_tot = 32ull * 32ull;
+        const uint64_t h = 32ull;
+        g2m::SramBumpAllocator sram;
+        sram.alloc("wy_g_beta_f32",  b_tot * 768ull,   4096ull);
+        sram.alloc("wy_q_gam_bf16",  b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_m_qk_bf16",   b_tot * 1536ull,  4096ull);
+        sram.alloc("wy_w_bf16",      b_tot * 12288ull, 4096ull);
+        sram.alloc("wy_u0_f32",      b_tot * 12288ull, 4096ull);
+        sram.alloc("wy_u_t_bf16",    b_tot * 6144ull,  4096ull);
+        sram.alloc("wy_y_inter_f32", b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_k_end_bf16",  b_tot * 12288ull, 4096ull);
+        sram.alloc("wy_y_intra_f32", b_tot * 4096ull,  4096ull);
+        sram.alloc("wy_s_f32_0",     h * 32768ull,     4096ull);
+        sram.alloc("wy_s_f32_1",     h * 32768ull,     4096ull);
+        sram.alloc("wy_s_bf16",      h * 16384ull,     4096ull);
+        sram.alloc("wy_p_f32",       h * 12288ull,     4096ull);
+        sram.alloc("wy_ds_f32",      h * 32768ull,     4096ull);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    if (!caught) {
+        throw std::runtime_error("audit_m5_gdp_wy_sram: overflow guard did not trigger for H_loc=32, T=512!");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -880,6 +1183,8 @@ int main() {
     audit_fb128_mode2_w64();
     audit_fb128_w5b_l0l1_and_moe();
     audit_phase6_w1_pingpong_and_oproj();
+    audit_m5_rolling_sram_moe();
+    audit_m5_gdp_wy_sram();
     audit_idx_mme_64k();
     audit_paged_idx_tiles();
     audit_dp_mme_idx_sram();
@@ -890,6 +1195,8 @@ int main() {
     test_verify_sparse_topk_agreement();
     test_markov_sample_top192_mirror();
     test_tree2_leviathan_distribution_invariance();
+    test_spec_batch_hysteresis_v2();
+    test_leviathan_linear_chain_invariance();
     std::printf("[test_sram_layout] PASS: all Gaudi2 48 MiB SRAM layouts + Wave 1B unit tests fit cleanly\n");
     return 0;
 }

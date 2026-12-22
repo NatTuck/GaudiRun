@@ -9,6 +9,9 @@
 //      must detect the residency drop and re-warm (rewarm_count >= 1, resident_ratio >= 0.99).
 //   4. kMlockStrict fails closed when available RAM is insufficient (override_available_bytes).
 //   5. Rapid start()/stop() teardown with no hang, no race, and idempotent stop().
+//   6. Headroom accounting for reserve_bytes + other_claim_bytes: kAuto picks kMlock only when
+//      avail >= need_new + reserve + other_claim, otherwise it falls back to kPrewarm with
+//      headroom_insufficient; saturating math must stay overflow-safe for huge claims.
 #include "g2m/host_table_residency.hpp"
 
 #include <fcntl.h>
@@ -21,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -432,6 +436,340 @@ void test5_rapid_start_stop() {
     report("test5_rapid_start_stop", before);
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: headroom accounting for reserve_bytes + other_claim_bytes (P1-5)
+// ---------------------------------------------------------------------------
+void test6_headroom_other_claim() {
+    const int before = g_failures;
+    std::printf("--- Test 6: headroom accounting (reserve_bytes + other_claim_bytes) ---\n");
+
+    const uint64_t kGiB = 1ull << 30;
+    const uint64_t need_new = kFileBytes;  // 16 MiB page-aligned table, smaps reuse disabled
+    const bool can_lock = try_raise_memlock_limit(kFileBytes);
+
+    // 6a. avail == need_new + reserve + other_claim (exact boundary) => kAuto resolves to kMlock
+    //     and leaves headroom_insufficient clear.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kAuto;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 32 * kGiB;
+        cfg.override_available_bytes = need_new + cfg.reserve_bytes + cfg.other_claim_bytes;
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6a avail=need_new+reserve+other_claim -> ok=%d mode=%s headroom_insufficient=%d "
+            "other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6a start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kMlock);
+        CHECK(!st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == cfg.other_claim_bytes);
+        mgr.stop();
+    }
+
+    // 6b. avail covers need_new + reserve but NOT need_new + reserve + other_claim: models a
+    //     203 GiB table + 32 GiB sibling claim + 32 GiB reserve on a 256 GiB host (scaled down to
+    //     the 16 MiB test table). kAuto must fall back to kPrewarm and flag headroom_insufficient.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kAuto;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 32 * kGiB;
+        cfg.override_available_bytes = need_new + cfg.reserve_bytes;  // 32 GiB short of the budget
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6b avail=need_new+reserve -> ok=%d mode=%s headroom_insufficient=%d other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6b start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kPrewarm);
+        CHECK(st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == cfg.other_claim_bytes);
+        CHECK(st.total_bytes == kFileBytes);
+        CHECK(st.mlock_failures == 0);
+        mgr.stop();
+    }
+
+    // 6c. Overflow safety: other_claim_bytes == UINT64_MAX - 1024 saturates reserved_total to
+    //     UINT64_MAX (must not wrap to a small value that would fake sufficient headroom).
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kAuto;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = UINT64_MAX - 1024;
+        cfg.override_available_bytes = 256 * kGiB;
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6c other_claim=UINT64_MAX-1024 -> ok=%d mode=%s headroom_insufficient=%d "
+            "other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6c start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kPrewarm);
+        CHECK(st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == cfg.other_claim_bytes);
+        mgr.stop();
+    }
+
+    // 6c'. Overflow safety on the second add: reserve_bytes near UINT64_MAX saturates
+    //      need_new + reserved_total without wrapping.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kAuto;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = UINT64_MAX - 64;
+        cfg.other_claim_bytes = 0;
+        cfg.override_available_bytes = 256 * kGiB;
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6c' reserve=UINT64_MAX-64 -> ok=%d mode=%s headroom_insufficient=%d other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6c' start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kPrewarm);
+        CHECK(st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == 0);
+        mgr.stop();
+    }
+
+    // 6d. Explicit kMlock with a reserve/other-claim shortfall: non-fatal warning only, the
+    //     request still starts in kMlock and flags headroom_insufficient.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kMlock;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 32 * kGiB;
+        cfg.override_available_bytes = need_new + cfg.reserve_bytes;
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6d explicit kMlock shortfall -> ok=%d mode=%s headroom_insufficient=%d other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6d start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kMlock);
+        CHECK(st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == cfg.other_claim_bytes);
+        mgr.stop();
+    }
+
+    // 6e. Explicit kMlockStrict with avail >= need_new but < need_new + reserve + other_claim:
+    //     warns, flags headroom_insufficient, and proceeds when mlock() is permitted.
+    if (can_lock) {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kMlockStrict;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 32 * kGiB;
+        cfg.override_available_bytes = need_new + cfg.reserve_bytes;
+        cfg.check_interval_sec = 30.0;
+        cfg.prewarm_threads = 2;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf(
+            "  6e strict reserve shortfall -> ok=%d mode=%s headroom_insufficient=%d other_claim=%llu\n",
+            int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient),
+            static_cast<unsigned long long>(st.other_claim_bytes));
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  6e start() failed: %s\n", err.c_str());
+        CHECK(st.active_mode == ResidencyMode::kMlockStrict);
+        CHECK(st.headroom_insufficient);
+        CHECK(st.other_claim_bytes == cfg.other_claim_bytes);
+        mgr.stop();
+    } else {
+        std::printf(
+            "  [WARN] RLIMIT_MEMLOCK too low for a strict 16 MiB lock; skipping 6e strict assertions\n");
+    }
+
+    // 6f. kMlockStrict still fails closed when avail < need_new, even with other_claim_bytes set.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kMlockStrict;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 32 * kGiB;
+        cfg.override_available_bytes = 1024;  // absurdly tiny
+        cfg.check_interval_sec = 30.0;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        std::printf("  6f strict avail<need_new -> ok=%d err='%s'\n", int(ok), err.c_str());
+        CHECK(!ok);
+        CHECK(!err.empty());
+        CHECK(mgr.stats().active_mode == ResidencyMode::kOff);
+    }
+
+    // 6g. Regression guard: with other_claim_bytes == 0 the PR3 threshold is unchanged --
+    //     avail == need_new + reserve_bytes still resolves to kMlock with no warning.
+    {
+        HostTableResidencyConfig cfg;
+        cfg.mode = ResidencyMode::kAuto;
+        cfg.allow_smaps_reuse = false;
+        cfg.reserve_bytes = 32 * kGiB;
+        cfg.other_claim_bytes = 0;
+        cfg.override_available_bytes = need_new + cfg.reserve_bytes;
+        cfg.check_interval_sec = 30.0;
+
+        HostTableResidency mgr;
+        std::string err;
+        const bool ok = mgr.start(g_extents, cfg, &err);
+        const auto st = mgr.stats();
+        std::printf("  6g auto other_claim=0 exact -> ok=%d mode=%s insufficient=%d\n",
+                    int(ok), residency_mode_name(st.active_mode), int(st.headroom_insufficient));
+        CHECK(ok);
+        CHECK(st.active_mode == ResidencyMode::kMlock);
+        CHECK(st.other_claim_bytes == 0);
+        CHECK(!st.headroom_insufficient);
+        mgr.stop();
+    }
+
+    report("test6_headroom_other_claim", before);
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: MADV_DONTFORK excludes forked workers & deferred start_watchdog()
+// ---------------------------------------------------------------------------
+void test7_dontfork_and_deferred_watchdog() {
+    const int before = g_failures;
+    std::printf("--- Test 7: MADV_DONTFORK and deferred start_watchdog() ---\n");
+
+    HostTableResidencyConfig cfg;
+    cfg.mode = ResidencyMode::kPrewarm;
+    cfg.start_watchdog_on_start = false;
+    cfg.allow_smaps_reuse = false;
+    cfg.check_interval_sec = 0.2;
+    cfg.rewarm_cooldown_sec = 0.5;
+    cfg.min_residency = 0.95;
+    cfg.prewarm_threads = 4;
+
+    HostTableResidency mgr;
+    std::string err;
+    const bool ok = mgr.start(g_extents, cfg, &err);
+    CHECK(ok);
+    if (!ok) {
+        std::fprintf(stderr, "  start() failed: %s\n", err.c_str());
+        report("test7_dontfork_and_deferred_watchdog", before);
+        return;
+    }
+
+    const double r0 = mgr.refresh_residency();
+    std::printf("  initial ratio=%.6f\n", r0);
+    CHECK(r0 >= 0.99);
+
+#ifdef MADV_DONTFORK
+    const pid_t pid = ::fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        FILE* f = std::fopen("/proc/self/maps", "r");
+        if (f == nullptr) ::_exit(2);
+        bool found = false;
+        char line[1024];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            if (std::strstr(line, g_tmp_path.c_str()) != nullptr) {
+                found = true;
+                break;
+            }
+        }
+        std::fclose(f);
+        ::_exit(found ? 3 : 0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        std::printf("  child /proc/self/maps check rc=%d (0=not inherited)\n", rc);
+        CHECK(rc == 0);
+    }
+#else
+    std::printf("  [WARN] MADV_DONTFORK unavailable; skipping fork-inheritance check\n");
+#endif
+
+    // Verify start_watchdog() is idempotent and arms the watchdog cleanly after fork.
+    mgr.start_watchdog();
+    mgr.start_watchdog();
+
+    double r1 = r0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const int fd = ::open(g_tmp_path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            (void)::posix_fadvise(fd, 0, static_cast<off_t>(kFileBytes), POSIX_FADV_DONTNEED);
+            (void)::close(fd);
+        }
+        r1 = mgr.refresh_residency();
+        if (r1 < 0.95) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::printf("  after evict ratio=%.6f\n", r1);
+    if (r1 < 0.95) {
+        bool rewarmed = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const HostTableResidencyStats st = mgr.stats();
+            if (st.rewarm_count >= 1 && st.resident_ratio >= 0.99) {
+                rewarmed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const HostTableResidencyStats st = mgr.stats();
+        std::printf("  deferred watchdog rewarm_count=%llu resident_ratio=%.6f\n",
+                    static_cast<unsigned long long>(st.rewarm_count), st.resident_ratio);
+        CHECK(rewarmed);
+        CHECK(st.rewarm_count >= 1);
+        CHECK(st.resident_ratio >= 0.99);
+    } else {
+        std::printf(
+            "  [WARN] page-cache eviction ineffective on this kernel; skipping deferred rewarm assertions\n");
+    }
+
+    mgr.stop();
+    mgr.stop();
+    report("test7_dontfork_and_deferred_watchdog", before);
+}
+
 }  // namespace
 
 int main() {
@@ -448,6 +786,8 @@ int main() {
     test3_prewarm_rewarm();
     test4_strict_insufficient_ram();
     test5_rapid_start_stop();
+    test6_headroom_other_claim();
+    test7_dontfork_and_deferred_watchdog();
 
     cleanup_temp_file();
 

@@ -114,7 +114,7 @@ HostKvOffloadStore::~HostKvOffloadStore() {
     release_stage_buffers();
 }
 
-void HostKvOffloadStore::init(const Device& dev, DirectRuntime& rt, const Dsv41KvCache& kv) {
+void HostKvOffloadStore::init(const Device& dev, DirectRuntime& rt, const CompressedKvCache& kv) {
     stop_prealloc_.store(true, std::memory_order_release);
     if (prealloc_thr_.joinable()) prealloc_thr_.join();
     stop_prealloc_.store(false, std::memory_order_release);
@@ -179,7 +179,7 @@ void HostKvOffloadStore::init(const Device& dev, DirectRuntime& rt, const Dsv41K
     pool_ = std::make_unique<NumaThreadPool>();
 }
 
-void HostKvOffloadStore::reset_slot_to_decode_empty(int slot, Dsv41KvCache* kv, bool keep_host_storage) {
+void HostKvOffloadStore::reset_slot_to_decode_empty(int slot, CompressedKvCache* kv, bool keep_host_storage) {
     if (stage_owner_slot_ == slot) {
         stage_owner_slot_ = -1;
         if (kv) kv->release_prefill_stage();
@@ -205,7 +205,7 @@ void HostKvOffloadStore::reset_slot_to_decode_empty(int slot, Dsv41KvCache* kv, 
     }
 }
 
-void HostKvOffloadStore::reset(Dsv41KvCache* kv) {
+void HostKvOffloadStore::reset(CompressedKvCache* kv) {
     if (!enabled_) return;
     stage_owner_slot_ = -1;
     solo_owner_slot_ = -1;
@@ -219,7 +219,7 @@ void HostKvOffloadStore::reset(Dsv41KvCache* kv) {
     for (int b = 0; b < max_slots_; ++b) reset_slot_to_decode_empty(b, nullptr, /*keep_host_storage=*/false);
 }
 
-void HostKvOffloadStore::reset_slot(int slot, Dsv41KvCache* kv) {
+void HostKvOffloadStore::reset_slot(int slot, CompressedKvCache* kv) {
     if (!enabled_ || slot < 0 || slot >= max_slots_) return;
     reset_slot_to_decode_empty(slot, kv, /*keep_host_storage=*/false);
 }
@@ -281,7 +281,7 @@ bool HostKvOffloadStore::identity_resident(int src, int slot) const {
     return table(src, slot).is_identity_resident();
 }
 
-bool HostKvOffloadStore::solo_identity_resident_for(const Dsv41KvCache& kv, int slot, int end_pos) const {
+bool HostKvOffloadStore::solo_identity_resident_for(const CompressedKvCache& kv, int slot, int end_pos) const {
     if (!enabled_) return true;
     if (!kv.has_c1_linear_region() || slot < 0 || slot >= max_slots_ || end_pos < 0) return false;
     if (kv.has_solo_region() && kv.paged_idx &&
@@ -304,7 +304,7 @@ bool HostKvOffloadStore::solo_identity_resident_for(const Dsv41KvCache& kv, int 
     return true;
 }
 
-void HostKvOffloadStore::upload_linear_rows(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+void HostKvOffloadStore::upload_linear_rows(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                             int src, int slot, int count) {
     auto& tbl = table(src, slot);
     const int n = std::min(count, tbl.hbm_cap);
@@ -357,7 +357,7 @@ void HostKvOffloadStore::upload_linear_rows(DirectRuntime& rt, const Stream& st,
     stats_.h2d_bytes += uint64_t(n) * (kCmpDataBytes + kCmpScBytes);
 }
 
-bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                                             int slot, KvHbmRegion target, int total_tokens_hint, int active_slots) {
     if (!enabled_ || slot < 0 || slot >= max_slots_) return (target == KvHbmRegion::Decode);
     if (target == KvHbmRegion::PrefillStage && !kv.has_prefill_stage()) target = KvHbmRegion::Decode;
@@ -463,7 +463,7 @@ bool HostKvOffloadStore::ensure_slot_region(DirectRuntime& rt, const Stream& st,
     return entered_requested;
 }
 
-bool HostKvOffloadStore::can_ingest_stage_async(DirectRuntime& rt, const Dsv41KvCache& kv,
+bool HostKvOffloadStore::can_ingest_stage_async(DirectRuntime& rt, const CompressedKvCache& kv,
                                                 int src, int slot, int logical_start, int count) {
     if (!enabled_ || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return false;
     auto& tbl = table(src, slot);
@@ -488,7 +488,7 @@ bool HostKvOffloadStore::can_ingest_stage_async(DirectRuntime& rt, const Dsv41Kv
     return ok;
 }
 
-uint32_t HostKvOffloadStore::submit_ingest_stage_async(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+uint32_t HostKvOffloadStore::submit_ingest_stage_async(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                                        int src, int slot, int logical_start, int count) {
     if (!enabled_ || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return 0u;
     auto& tbl = table(src, slot);
@@ -552,7 +552,7 @@ uint32_t HostKvOffloadStore::submit_ingest_stage_async(DirectRuntime& rt, const 
 }
 
 uint32_t HostKvOffloadStore::submit_ingest_solo_async_all4(DirectRuntime& rt, const Stream& st,
-                                                           const Dsv41KvCache& kv, int slot,
+                                                           const CompressedKvCache& kv, int slot,
                                                            int start_pos, int committed) {
     if (!enabled_ || committed <= 0 || slot < 0 || slot >= max_slots_) return 0u;
     const int r2_beg = start_pos >> 1;
@@ -641,7 +641,7 @@ uint32_t HostKvOffloadStore::submit_ingest_solo_async_all4(DirectRuntime& rt, co
     return credits;
 }
 
-void HostKvOffloadStore::ingest_contiguous(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+void HostKvOffloadStore::ingest_contiguous(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                            int src, int slot, int logical_start, int count) {
     if (!enabled_ || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
     const uint64_t t_ing0 = hk_now_us();
@@ -735,7 +735,7 @@ void HostKvOffloadStore::ingest_contiguous(DirectRuntime& rt, const Stream& st, 
     stats_v2_.ingest_d2h_us += (hk_now_us() - t_ing0);
 }
 
-void HostKvOffloadStore::ingest_positions(DirectRuntime& rt, const Dsv41KvCache& kv,
+void HostKvOffloadStore::ingest_positions(DirectRuntime& rt, const CompressedKvCache& kv,
                                           int src, int slot, const int32_t* pos_arr, int count, int ratio) {
     if (!enabled_ || !pos_arr || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
     constexpr int kMaxIngestPositions = 16;
@@ -755,7 +755,7 @@ void HostKvOffloadStore::ingest_positions(DirectRuntime& rt, const Dsv41KvCache&
     ingest_logical_rows(rt, kv, src, slot, lrows, n_rows);
 }
 
-void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const Dsv41KvCache& kv,
+void HostKvOffloadStore::ingest_logical_rows(DirectRuntime& rt, const CompressedKvCache& kv,
                                              int src, int slot, const int* lrows, int n_rows) {
     if (!enabled_ || !lrows || n_rows <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
     const uint64_t t_ing0 = hk_now_us();
@@ -876,7 +876,7 @@ void HostKvOffloadStore::relocate_committed_rows(int src, int slot,
     host_private_bytes_ += table(src, slot).relocate_committed_rows(src_lrows, dst_lrows, n_pairs, new_valid_len);
 }
 
-void HostKvOffloadStore::ensure_linear_prefix(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+void HostKvOffloadStore::ensure_linear_prefix(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                               int src, int slot, int count) {
     if (!enabled_ || count <= 0 || src < 0 || src >= 4 || slot < 0 || slot >= max_slots_) return;
     auto& tbl = table(src, slot);
@@ -912,7 +912,7 @@ void HostKvOffloadStore::ensure_linear_prefix(DirectRuntime& rt, const Stream& s
     if (!tbl.wrapped) tbl.linear_filled = std::max(tbl.linear_filled, n);
 }
 
-bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                           int src, const int* tok_slots, int tok_start, int tok_count,
                                           uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id) {
     if (!enabled_ || tok_count <= 0 || src < 0 || src >= 4) return true;
@@ -1129,7 +1129,7 @@ bool HostKvOffloadStore::remap_range_impl(DirectRuntime& rt, const Stream& st, c
     return true;
 }
 
-bool HostKvOffloadStore::try_sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+bool HostKvOffloadStore::try_sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                                    int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                                    int layer_id) {
     if (!enabled_ || T <= 0 || src < 0 || src >= 4) return true;
@@ -1167,7 +1167,7 @@ bool HostKvOffloadStore::try_sync_and_remap_c_idxs(DirectRuntime& rt, const Stre
     return remap_range_impl(rt, st, kv, src, tok_slots, 0, T, c_idxs_dev_addr, /*throw_on_overflow=*/false, layer_id);
 }
 
-bool HostKvOffloadStore::try_remap_cached_subrange(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+bool HostKvOffloadStore::try_remap_cached_subrange(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                                    int src, int kv_slot, int tok_start, int tok_count,
                                                    uint64_t c_idxs_dev_addr, int layer_id, bool throw_on_overflow) {
     if (!enabled_ || tok_count <= 0 || src < 0 || src >= 4) return true;
@@ -1176,14 +1176,14 @@ bool HostKvOffloadStore::try_remap_cached_subrange(DirectRuntime& rt, const Stre
                             throw_on_overflow, layer_id);
 }
 
-void HostKvOffloadStore::remap_cached_subrange(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+void HostKvOffloadStore::remap_cached_subrange(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                                int src, int kv_slot, int tok_start, int tok_count,
                                                uint64_t c_idxs_dev_addr, int layer_id) {
     (void)try_remap_cached_subrange(rt, st, kv, src, kv_slot, tok_start, tok_count, c_idxs_dev_addr,
                                     layer_id, /*throw_on_overflow=*/true);
 }
 
-void HostKvOffloadStore::sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+void HostKvOffloadStore::sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                                int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                                int layer_id) {
     if (!try_sync_and_remap_c_idxs(rt, st, kv, src, tok_slots, T, c_idxs_dev_addr, layer_id)) {
@@ -1207,7 +1207,7 @@ void HostKvOffloadStore::restore_last_logical_cidxs(DirectRuntime& rt, uint64_t 
     }
 }
 
-void HostKvOffloadStore::copy_slot(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+void HostKvOffloadStore::copy_slot(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                                    int src_slot, int dst_slot, int seq_len) {
     if (!enabled_ || src_slot == dst_slot || src_slot < 0 || dst_slot < 0 ||
         src_slot >= max_slots_ || dst_slot >= max_slots_) {
@@ -1265,7 +1265,7 @@ void HostKvOffloadStore::snapshot_slot(int slot, int prefix_len, std::vector<uin
     }
 }
 
-void HostKvOffloadStore::restore_slot(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+void HostKvOffloadStore::restore_slot(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                                       int slot, int prefix_len, const uint8_t* data, size_t bytes) {
     if (!enabled_ || slot < 0 || slot >= max_slots_ || prefix_len <= 0 || !data || bytes == 0) return;
     reset_slot_to_decode_empty(slot, &kv, /*keep_host_storage=*/false);
@@ -1309,7 +1309,7 @@ void HostKvOffloadStore::write_rows(int s, int slot, int row_start, int row_coun
     host_private_bytes_ += table(s, slot).storage.write_contiguous(row_start, row_count, src_data, src_sc);
 }
 
-void HostKvOffloadStore::finish_restore(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+void HostKvOffloadStore::finish_restore(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                                         int slot, int prefix_len) {
     if (!enabled_ || slot < 0 || slot >= max_slots_ || prefix_len <= 0) return;
     reset_slot_to_decode_empty(slot, &kv, /*keep_host_storage=*/true);
@@ -1330,7 +1330,7 @@ void HostKvOffloadStore::finish_restore(DirectRuntime& rt, const Stream& st, Dsv
     }
 }
 
-void HostKvOffloadStore::seed_long_ctx(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+void HostKvOffloadStore::seed_long_ctx(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                                        int slot, int prefix_len, int target_pos) {
     if (!enabled_ || slot < 0 || slot >= max_slots_) return;
     ensure_slot_region(rt, st, kv, slot, KvHbmRegion::Decode);

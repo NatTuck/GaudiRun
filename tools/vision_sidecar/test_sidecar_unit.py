@@ -515,6 +515,26 @@ def test_live_sidecar() -> None:
         assert h_end["active_files"] == 0 and h_end["active_bytes"] == 0
         print(f"[PASS] Sidecar /encode_video 15s ({len(vresp['frames'])} frames, {vresp['total_vision_tokens']} toks, "
               f"{vresp['elapsed_ms']:.0f} ms) + /release -> active_files=0")
+
+        # Client abrupt disconnect (BrokenPipeError) before response write must NOT leak /dev/shm leases!
+        raw_req_body = json.dumps({"url": imgs_b64[1], "max_n_token": 256}).encode("utf-8")
+        raw_req = (
+            f"POST /encode_image HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw_req_body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("utf-8") + raw_req_body
+        s_drop = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_drop.connect(sock_path)
+        s_drop.sendall(raw_req)
+        s_drop.close()  # close immediately so sidecar hits BrokenPipeError when replying!
+        time.sleep(1.5)
+        code, h_drop = uds_request(sock_path, "GET", "/health")
+        assert code == 200 and h_drop["active_files"] == 0 and h_drop["active_bytes"] == 0, (
+            f"BrokenPipeError leaked /dev/shm lease: {h_drop}"
+        )
+        print("[PASS] Sidecar BrokenPipeError abrupt client disconnect -> 0 /dev/shm leases leaked")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

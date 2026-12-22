@@ -1092,7 +1092,12 @@ void DirectRuntime::submit_dyn_upload_join_gather_chain_sync(DirectDynMmeSet* dy
 }
 
 void DirectRuntime::wait_host_credits(uint64_t credits, uint64_t timeout_us) {
-    if (credits > 0) impl_->wait_fence(credits, timeout_us, "wait_host_credits");
+    if (credits > 0) {
+        impl_->wait_fence(credits, timeout_us, "wait_host_credits");
+        if (!impl_->inflight_chains.empty()) {
+            impl_->release_inflight_chains_for_credits(credits);
+        }
+    }
 }
 
 void DirectRuntime::submit_pdma_h2d_scatter_fence63(std::span<const PdmaH2D> xfers) {
@@ -1317,6 +1322,18 @@ double DirectRuntime::run_chain(std::span<DirectPlan* const> plans) {
         if (pl) active.push_back(pl);
     if (active.empty()) return 0.0;
 
+    struct ScopedPlanPins {
+        const std::vector<DirectPlan*>& pls;
+        bool active = true;
+        explicit ScopedPlanPins(const std::vector<DirectPlan*>& v) noexcept : pls(v) {
+            for (DirectPlan* pl : pls) if (pl) pl->pin_inflight();
+        }
+        ~ScopedPlanPins() {
+            if (!active) return;
+            for (DirectPlan* pl : pls) if (pl) pl->unpin_inflight();
+        }
+    } pin_guard(active);
+
     constexpr uint32_t kChunkBudget = 20480u;
     const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;
     const double t0 = now_us();
@@ -1391,6 +1408,18 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
         else flush_patches(active);
     }
 
+    struct ScopedSubmitPins {
+        const std::vector<DirectPlan*>& pls;
+        bool own = true;
+        explicit ScopedSubmitPins(const std::vector<DirectPlan*>& v) noexcept : pls(v) {
+            for (DirectPlan* pl : pls) if (pl) pl->pin_inflight();
+        }
+        ~ScopedSubmitPins() {
+            if (!own) return;
+            for (DirectPlan* pl : pls) if (pl) pl->unpin_inflight();
+        }
+    } pin_guard(active);
+
     constexpr uint32_t kChunkBudget = 20480u;
     const uint64_t base = mmDCORE2_SYNC_MNGR_OBJS_BASE;
     ScalRingWindow ring;
@@ -1438,11 +1467,19 @@ uint32_t DirectRuntime::submit_chain(std::span<DirectPlan* const> plans, bool al
             }
         }
     }
-    return uint32_t(ring.in_flight_count());
+    const uint32_t in_flight = uint32_t(ring.in_flight_count());
+    if (in_flight > 0u) {
+        pin_guard.own = false;
+        s.inflight_chains.push_back(Impl::InflightChainRec{in_flight, std::move(active)});
+    }
+    return in_flight;
 }
 
 void DirectRuntime::wait_chain(uint32_t in_flight) {
-    if (in_flight > 0) impl_->wait_fence(in_flight, Impl::kDefaultWaitTimeoutUs, "wait_chain");
+    if (in_flight > 0) {
+        impl_->wait_fence(in_flight, Impl::kDefaultWaitTimeoutUs, "wait_chain");
+        impl_->release_inflight_chains_for_credits(in_flight);
+    }
 }
 
 double DirectRuntime::run_waves(std::span<const DirectWave> steps) {

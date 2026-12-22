@@ -3871,6 +3871,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
             tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
             tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
             tpc->synchronize();
+            last_verify_has_sparse_ = true;
             Dsv41VerifyResult res;
             res.target_tokens.assign(size_t(T_ver), 0);
             res.verify_ms = now_ms() - t0;
@@ -3893,6 +3894,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_batch_impl(const int32_t* toks6_bat
         Dsv41VerifyResult res;
         res.target_tokens.resize(size_t(T_ver));
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(size_t(T_ver) * 4u));
+        last_verify_has_sparse_ = false;
         if (gather_sparse_topk) gather_tp4_verify_topk(T_ver);
         res.verify_ms = now_ms() - t0;
         return res;

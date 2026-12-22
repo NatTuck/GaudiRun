@@ -1,5 +1,6 @@
 // Direct Gaudi2 MME/TPC descriptor emitters: DirectDynMmeSet and DirectPlan build/patch/prepare/run.
 #include "direct_mme_internal.hpp"
+#include "g2m/tpc_validate.hpp"
 
 namespace g2m {
 
@@ -38,6 +39,15 @@ DevMmeStageInfo DirectDynMmeSet::init_device_stage(uint32_t stage_idx, const Mme
     if ((rw_code_dev & 255ull) != 0ull) throw std::invalid_argument("direct_mme: rw_code_dev must be 256B aligned");
     if (k_cap == 0u || (k_cap & 3u) != 0u) throw std::invalid_argument("direct_mme: k_cap must be positive mult of 4");
     if (d.ecb_used >= d.max_ecbs) throw std::runtime_error("direct_mme: init_device_stage exceeds max_ecbs");
+    // Fail-closed: the 64B RW-HBM patch slot only carries 4 absolute addresses, so
+    // synthesized templates with per-descriptor relative byte offsets cannot be used here.
+    for (const auto& desc : tmpl.descs) {
+        if (desc.off_a || desc.off_b || desc.off_c0 || desc.off_c1) {
+            throw std::invalid_argument(
+                "direct_mme: init_device_stage does not support per-descriptor byte offsets "
+                "(off_a/off_b/off_c0/off_c1 must be 0)");
+        }
+    }
 
     auto& st = d.stages[stage_idx];
     st.ecbs.clear();
@@ -276,8 +286,16 @@ uint32_t DirectDynMmeSet::set_stage(uint32_t stage_idx, std::span<const DirectMm
         validate_mme_addr_128b(job.c1, "C1", "DirectDynMmeSet::set_stage");
         const auto& tmpl = *job.tmpl;
         st.sig_credits += tmpl.signal_count;
-        const uint64_t addr4[4] = {job.c1, job.c0, job.a, job.b};
         for (const auto& desc : tmpl.descs) {
+            const uint64_t a_eff = job.a + desc.off_a;
+            const uint64_t b_eff = job.b + desc.off_b;
+            const uint64_t c0_eff = job.c0 + desc.off_c0;
+            const uint64_t c1_eff = job.c1 + desc.off_c1;
+            validate_mme_addr_128b(a_eff,  "A",  "DirectDynMmeSet::set_stage");
+            validate_mme_addr_128b(b_eff,  "B",  "DirectDynMmeSet::set_stage");
+            validate_mme_addr_128b(c0_eff, "C0", "DirectDynMmeSet::set_stage");
+            validate_mme_addr_128b(c1_eff, "C1", "DirectDynMmeSet::set_stage");
+            const uint64_t addr4[4] = {c1_eff, c0_eff, a_eff, b_eff};
             const uint32_t e = desc.engine;
             if (e == 0 && (sz[0] > chunk_lim || sz[1] > chunk_lim)) flush_chunk();
             char* dst = d.prog_buf[e] + sz[e];
@@ -372,6 +390,16 @@ void DirectDynMmeSet::upload() {
     s.wait_fence_own(1, DirectRuntime::Impl::kDefaultWaitTimeoutUs, "dyn_mme_upload");
 }
 
+bool DirectDynMmeSet::get_upload_xfer(uint64_t& src_dev_va, uint64_t& dst_dev_va, uint32_t& bytes) const {
+    const auto& d = *impl_;
+    if (!d.code_used) return false;
+    const auto& s = d.rt.impl();
+    src_dev_va = s.pdma_dyn_dev + DirectRuntime::Impl::kPdmaTxOff;
+    dst_dev_va = d.code_dev;
+    bytes = uint32_t(d.code_used);
+    return true;
+}
+
 uint32_t DirectDynMmeSet::stage_credits(uint32_t stage_idx) const { return impl_->stages.at(stage_idx).sig_credits; }
 size_t DirectDynMmeSet::last_code_bytes() const { return impl_->code_used; }
 uint32_t DirectDynMmeSet::last_ecb_count() const { return impl_->ecb_used; }
@@ -393,6 +421,9 @@ void DirectPlan::set_lane(uint32_t lane) {
     auto& p = *impl_;
     if (!p.stages.empty() || lane > 2) throw std::logic_error("direct_mme: set_lane before first stage (0..2)");
     p.lane = lane;
+    p.tpc_merge_stage = -1;
+    p.mme_merge_stage = -1;
+    p.mme_merge_last_tick_stage = -1;
     if (lane == 1) {
         p.sob_off = 0; p.next_mme_mon = 0; p.mme_mon_end = 56; p.next_tpc_mon = Impl::kMmeMonLimit; p.tpc_mon_end = 752;
     } else if (lane == 2) {
@@ -406,10 +437,39 @@ void DirectPlan::set_mme_chunk_limit(uint32_t n) {
     if (n < 1 || n > 9) throw std::invalid_argument("direct_mme: MME chunk limit 1..9");
     impl_->mme_chunk_limit = n;
 }
-void DirectPlan::end_mme_stage() { impl_->mme_stage_break = true; }
+void DirectPlan::end_mme_stage() {
+    impl_->mme_stage_break = true;
+    impl_->mme_merge_stage = -1;
+    impl_->mme_merge_last_tick_stage = -1;
+}
+void DirectPlan::set_tpc_merge(bool enable) {
+    auto& p = *impl_;
+    if (p.prepared) throw std::logic_error("direct_mme: set_tpc_merge after prepare()");
+    p.tpc_merge = enable;
+    if (!enable) p.tpc_merge_stage = -1;
+}
+void DirectPlan::set_tpc_lean(bool enable) {
+    auto& p = *impl_;
+    if (p.prepared) throw std::logic_error("direct_mme: set_tpc_lean after prepare()");
+    p.tpc_lean = enable;
+}
+void DirectPlan::set_mme_merge(bool enable) {
+    auto& p = *impl_;
+    if (p.prepared) throw std::logic_error("direct_mme: set_mme_merge after prepare()");
+    p.mme_merge = enable;
+    if (!enable) {
+        p.mme_merge_stage = -1;
+        p.mme_merge_last_tick_stage = -1;
+    }
+}
 void DirectPlan::set_opt_id(int id) {
     if (id < -1 || id >= 64) throw std::invalid_argument("direct_mme: opt_id must be -1 or 0..63");
     if (impl_->next_opt_id != id) impl_->mme_stage_break = true;
+    if (id >= 0) {
+        impl_->tpc_merge_stage = -1;
+        impl_->mme_merge_stage = -1;
+        impl_->mme_merge_last_tick_stage = -1;
+    }
     impl_->next_opt_id = id;
 }
 void DirectPlan::set_opt_mask(uint64_t mask) { impl_->opt_mask = mask; }
@@ -448,8 +508,10 @@ void DirectPlan::rebind_tick_slots(const std::string& new_plan_tag) {
         // overwrite a prior layer's live dynamic slot!
         const uint32_t target_slot = (dslot >= 0) ? uint32_t(dslot) : tp->sink_slot;
         for (const auto& loc : st.tick_locs) {
-            if (loc.chunk >= st.ecbs.size() || loc.engine >= st.ecbs[loc.chunk].engine_offsets.size()) continue;
-            auto& ecb = st.ecbs[loc.chunk];
+            if (loc.stage >= p.stages.size()) continue;
+            auto& target_st = p.stages[loc.stage];
+            if (loc.chunk >= target_st.ecbs.size() || loc.engine >= target_st.ecbs[loc.chunk].engine_offsets.size()) continue;
+            auto& ecb = target_st.ecbs[loc.chunk];
             const uint64_t addr = loc.is_end ? tp->end_addr(target_slot, loc.engine)
                                              : tp->start_addr(target_slot, loc.engine);
             const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
@@ -494,6 +556,8 @@ void DirectPlan::add_dyn_mme(const DirectDynMmeSet* dyn_set, uint32_t dyn_stage_
     }
     p.stages.push_back(std::move(st));
     p.mme_stage_break = true;
+    p.mme_merge_stage = -1;
+    p.mme_merge_last_tick_stage = -1;
 }
 
 void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64_t c0, uint64_t c1,
@@ -515,9 +579,163 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
     else if (sig_sob >= 0) p.max_sob_used = std::max(p.max_sob_used, uint32_t(sig_sob) + 1);
     if (wait_sob >= 0) p.max_sob_used = std::max(p.max_sob_used, uint32_t(wait_sob) + 1);
 
+    auto& tp_ptr = p.rt.impl().tick_prof;
+    const std::string tname = tmpl.name.empty() ? "mme" : tmpl.name;
+
+    // mme_merge: append MME descriptors onto the active merge target's ECB chunks
+    // (preserving causal fence safety, per-descriptor off_a/b/c0/c1, patch_tags, and 50 MHz ticks).
+    const bool can_mme_merge =
+        p.mme_merge && p.mme_merge_stage >= 0 && p.next_opt_id < 0 && p.lane == 0 && !p.mme_stage_break &&
+        p.stages[size_t(p.mme_merge_stage)].group == SCAL_MME_COMPUTE_GROUP &&
+        p.stages[size_t(p.mme_merge_stage)].dyn_set == nullptr &&
+        !p.stages[size_t(p.mme_merge_stage)].cur.empty() &&
+        p.stages[size_t(p.mme_merge_stage)].engine_mask == tmpl.engine_mask &&
+        is_merge_causal_safe(p, p.mme_merge_stage, SCAL_MME_COMPUTE_GROUP, wait_sob, st_fence);
+    if (can_mme_merge) {
+        p.mme_stage_break = false;
+        const uint32_t tstage = uint32_t(p.mme_merge_stage);
+        const bool mme_mb = !(tp_ptr && tp_ptr->enabled);
+        size_t owner_stage = size_t(tstage);
+        const bool has_intervening = (p.stages.size() - 1u > owner_stage);
+
+        if (wait_sob >= 0) {
+            if (tp_ptr && tp_ptr->enabled && p.mme_merge_last_tick_stage >= 0 &&
+                size_t(p.mme_merge_last_tick_stage) < p.stages.size() &&
+                is_sob_reachable_from_stage(p, size_t(p.mme_merge_last_tick_stage), wait_sob)) {
+                auto& prev_ts = p.stages[size_t(p.mme_merge_last_tick_stage)];
+                auto& tg_cur = p.stages[owner_stage];
+                for (uint32_t e = 0; e < 2; ++e) {
+                    if (prev_ts.tick_start_emitted[e]) {
+                        prev_ts.tick_locs.push_back({tstage, uint32_t(tg_cur.chunks.size()), e,
+                                                     uint32_t(tg_cur.cur[e].size() + offsetof(packet_msg_long, addr)), true});
+                        push_timestamp(tg_cur.cur[e], tp_ptr->end_addr(uint32_t(prev_ts.tick_slot), e),
+                                       /*eng_barrier=*/true, /*msg_barrier=*/false);
+                        prev_ts.tick_start_emitted[e] = false;
+                    }
+                }
+            }
+            Impl::Stage ph;
+            ph.group = SCAL_MME_COMPUTE_GROUP;
+            ph.opt_id = -1;
+            ph.sig_sob_rel = sig_sob;
+            ph.sig_credits = tmpl.signal_count;
+            ph.sig_events.push_back({sig_sob, tmpl.signal_count});
+            ph.wait_sob = wait_sob;
+            ph.wait_target = wait_target;
+            ph.fence_id = st_fence;
+            ph.engine_mask = tmpl.engine_mask;
+            ph.mon_first = p.alloc_mme_mon(st_fence);
+            if (tp_ptr && tp_ptr->enabled) {
+                p.tick_prof = tp_ptr;
+                DirectRuntime::Impl::TickSlotMeta m{};
+                m.plan_tag = p.prof_tag;
+                m.op_name = tname;
+                m.is_mme = true;
+                m.stage_idx = uint32_t(p.stages.size());
+                m.engine_mask = tmpl.engine_mask;
+                m.active_engines = ((tmpl.engine_mask & 1u) ? 1u : 0u) + ((tmpl.engine_mask & 2u) ? 1u : 0u);
+                ph.tick_slot = tp_ptr->alloc_static(m);
+                ph.tick_op_name = tname;
+                if (ph.tick_slot >= 0) p.owned_tick_slots.push_back(uint32_t(ph.tick_slot));
+            }
+            owner_stage = p.stages.size();
+            p.stages.push_back(std::move(ph));
+        } else if (has_intervening) {
+            // Preserve exact DAG ordering in audit_sync_stages() when a TPC stage sits between tg and this wait-free MME.
+            Impl::Stage ph;
+            ph.group = SCAL_MME_COMPUTE_GROUP;
+            ph.opt_id = -1;
+            ph.sig_sob_rel = sig_sob;
+            ph.sig_credits = tmpl.signal_count;
+            ph.sig_events.push_back({sig_sob, tmpl.signal_count});
+            ph.engine_mask = tmpl.engine_mask;
+            owner_stage = p.stages.size();
+            p.stages.push_back(std::move(ph));
+        } else {
+            auto& tg0 = p.stages[owner_stage];
+            tg0.sig_credits += tmpl.signal_count;
+            tg0.sig_events.push_back({sig_sob, tmpl.signal_count});
+            if (tg0.tick_slot >= 0 && tg0.tick_op_name.size() < 96u) {
+                tg0.tick_op_name += "+" + tname;
+            }
+        }
+
+        auto& tg = p.stages[tstage];
+        auto& owner = p.stages[owner_stage];
+        bool fenced[2] = {false, false};
+        for (const auto& d : tmpl.descs) {
+            if (d.engine > 1) throw std::runtime_error("direct_mme: invalid MME engine index");
+            if (tg.cnt[d.engine] >= p.mme_chunk_limit) tg.flush_mme_chunk(mme_mb);
+            if (wait_sob >= 0 && !fenced[d.engine]) {
+                push_fence(tg.cur[d.engine], st_fence, mme_mb);
+                tg.last[d.engine].clear();
+                fenced[d.engine] = true;
+            }
+            if (wait_sob >= 0 && owner.tick_slot >= 0 && !owner.tick_start_emitted[d.engine]) {
+                owner.tick_locs.push_back({tstage, uint32_t(tg.chunks.size()), d.engine,
+                                           uint32_t(tg.cur[d.engine].size() + offsetof(packet_msg_long, addr)), false});
+                push_timestamp(tg.cur[d.engine], tp_ptr->start_addr(uint32_t(owner.tick_slot), d.engine), false, false);
+                owner.tick_start_emitted[d.engine] = true;
+            }
+            const uint32_t chunk_idx = uint32_t(tg.chunks.size());
+            const size_t scan_from = tg.cur[d.engine].size();
+            const uint64_t a_eff = a + d.off_a;
+            const uint64_t b_eff = b + d.off_b;
+            const uint64_t c0_eff = c0 + d.off_c0;
+            const uint64_t c1_eff = c1 + d.off_c1;
+            validate_mme_addr_128b(a_eff,  "A",  "DirectPlan::add_mme");
+            validate_mme_addr_128b(b_eff,  "B",  "DirectPlan::add_mme");
+            validate_mme_addr_128b(c0_eff, "C0", "DirectPlan::add_mme");
+            validate_mme_addr_128b(c1_eff, "C1", "DirectPlan::add_mme");
+            auto w = d.words;
+            auto set = [&](uint32_t off, uint32_t val) { w[(off - 8) / 4] = val; };
+            set(0x08, uint32_t(c1_eff)); set(0x0c, uint32_t(c1_eff >> 32));
+            set(0x10, uint32_t(c0_eff)); set(0x14, uint32_t(c0_eff >> 32));
+            set(0x18, uint32_t(a_eff));  set(0x1c, uint32_t(a_eff >> 32));
+            set(0x20, uint32_t(b_eff));  set(0x24, uint32_t(b_eff >> 32));
+            set(0x14c, uint32_t(mmDCORE2_SYNC_MNGR_OBJS_BASE + sob_idx * 4));
+            const bool diff_on = p.rt.impl().opt.mme_diff;
+            auto& lastw = tg.last[d.engine];
+            if (!diff_on || lastw.size() != w.size()) {
+                push_regs_bulk(tg.cur[d.engine], 0xb008, w.data(), 182, false, mme_mb);
+            } else {
+                constexpr uint32_t kAddrWords = 8, kSobWord = (0x14c - 8) / 4;
+                push_regs_bulk(tg.cur[d.engine], 0xb008, w.data(), kAddrWords, false, mme_mb);
+                auto need = [&](uint32_t i) { return w[i] != lastw[i] || i == kSobWord; };
+                for (uint32_t i = kAddrWords; i < 182;) {
+                    if (!need(i)) { ++i; continue; }
+                    uint32_t j = i + 1;
+                    for (uint32_t k = j; k < 182 && k < j + 2; ++k)
+                        if (need(k)) { j = k + 1; k = j - 1; }
+                    push_regs_bulk(tg.cur[d.engine], uint16_t(0xb008 + 4 * i), w.data() + i, j - i, false, mme_mb);
+                    i = j;
+                }
+            }
+            lastw.assign(w.begin(), w.end());
+            auto rec_mme = [&](int tag, uint32_t reg_lo, uint64_t init_a, uint64_t addend) {
+                if (tag < 0) return;
+                const int64_t lo = find_reg_payload(tg.cur[d.engine], scan_from, reg_lo);
+                const int64_t hi = find_reg_payload(tg.cur[d.engine], scan_from, reg_lo + 4);
+                if (lo < 0 || hi < 0) throw std::runtime_error("direct_mme: MME patch reg not found");
+                p.patches[tag].push_back({tstage, chunk_idx, d.engine, uint32_t(lo), uint32_t(hi), init_a, addend});
+            };
+            rec_mme(patch_tags[0], 0xb018, a_eff, d.off_a);
+            rec_mme(patch_tags[1], 0xb020, b_eff, d.off_b);
+            rec_mme(patch_tags[2], 0xb010, c0_eff, d.off_c0);
+            rec_mme(patch_tags[3], 0xb008, c1_eff, d.off_c1);
+            push_reg(tg.cur[d.engine], 0xb004, 0x3ff, false, mme_mb);
+            ++tg.cnt[d.engine];
+        }
+        if (wait_sob >= 0 && owner.tick_slot >= 0) {
+            p.mme_merge_last_tick_stage = int32_t(owner_stage);
+        }
+        return;
+    }
+
     const bool append_prev = (!p.mme_stage_break && wait_sob < 0 && !p.stages.empty() &&
                               p.stages.back().group == SCAL_MME_COMPUTE_GROUP &&
                               p.stages.back().dyn_set == nullptr &&
+                              !p.stages.back().cur.empty() &&
                               p.stages.back().engine_mask == tmpl.engine_mask &&
                               p.stages.back().opt_id == p.next_opt_id &&
                               (p.next_opt_id < 0 || p.stages.back().sig_sob_rel == sig_sob));
@@ -536,15 +754,17 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
             st.mon_first = p.alloc_mme_mon(st_fence);
         }
         p.stages.push_back(std::move(st));
+        if (p.mme_merge && p.next_opt_id < 0 && p.lane == 0) {
+            p.mme_merge_stage = int(p.stages.size() - 1);
+            p.mme_merge_last_tick_stage = -1;
+        }
     }
     const uint32_t stage_idx = uint32_t(p.stages.size() - 1);
     auto& st = p.stages.back();
     st.sig_credits += tmpl.signal_count;
     st.sig_events.push_back({sig_sob, tmpl.signal_count});
 
-    auto& tp_ptr = p.rt.impl().tick_prof;
     if (tp_ptr && tp_ptr->enabled) {
-        const std::string tname = tmpl.name.empty() ? "mme" : tmpl.name;
         if (!append_prev) {
             p.tick_prof = tp_ptr;
             DirectRuntime::Impl::TickSlotMeta m{};
@@ -556,13 +776,18 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
             m.active_engines = ((tmpl.engine_mask & 1u) ? 1u : 0u) + ((tmpl.engine_mask & 2u) ? 1u : 0u);
             st.tick_slot = tp_ptr->alloc_static(m);
             st.tick_op_name = tname;
-            if (st.tick_slot >= 0) p.owned_tick_slots.push_back(uint32_t(st.tick_slot));
+            if (st.tick_slot >= 0) {
+                p.owned_tick_slots.push_back(uint32_t(st.tick_slot));
+                if (p.mme_merge && p.mme_merge_stage == int(stage_idx)) {
+                    p.mme_merge_last_tick_stage = int32_t(stage_idx);
+                }
+            }
         } else if (st.tick_slot >= 0 && st.tick_op_name.size() < 96u) {
             st.tick_op_name += "+" + tname;
         }
     }
 
-    const bool mme_mb = (st.tick_slot < 0);
+    const bool mme_mb = (st.tick_slot < 0) && !(p.mme_merge && tp_ptr && tp_ptr->enabled);
     for (const auto& d : tmpl.descs) {
         if (d.engine > 1) throw std::runtime_error("direct_mme: invalid MME engine index");
         if (st.cnt[d.engine] >= p.mme_chunk_limit) st.flush_mme_chunk(mme_mb);
@@ -571,19 +796,27 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
             st.fence_added[d.engine] = true;
         }
         if (st.tick_slot >= 0 && !st.tick_start_emitted[d.engine]) {
-            st.tick_locs.push_back({uint32_t(st.chunks.size()), d.engine,
+            st.tick_locs.push_back({stage_idx, uint32_t(st.chunks.size()), d.engine,
                                     uint32_t(st.cur[d.engine].size() + offsetof(packet_msg_long, addr)), false});
             push_timestamp(st.cur[d.engine], tp_ptr->start_addr(uint32_t(st.tick_slot), d.engine), false, false);
             st.tick_start_emitted[d.engine] = true;
         }
         const uint32_t chunk_idx = uint32_t(st.chunks.size());
         const size_t scan_from = st.cur[d.engine].size();
+        const uint64_t a_eff = a + d.off_a;
+        const uint64_t b_eff = b + d.off_b;
+        const uint64_t c0_eff = c0 + d.off_c0;
+        const uint64_t c1_eff = c1 + d.off_c1;
+        validate_mme_addr_128b(a_eff,  "A",  "DirectPlan::add_mme");
+        validate_mme_addr_128b(b_eff,  "B",  "DirectPlan::add_mme");
+        validate_mme_addr_128b(c0_eff, "C0", "DirectPlan::add_mme");
+        validate_mme_addr_128b(c1_eff, "C1", "DirectPlan::add_mme");
         auto w = d.words;
         auto set = [&](uint32_t off, uint32_t val) { w[(off - 8) / 4] = val; };
-        set(0x08, uint32_t(c1)); set(0x0c, uint32_t(c1 >> 32));
-        set(0x10, uint32_t(c0)); set(0x14, uint32_t(c0 >> 32));
-        set(0x18, uint32_t(a));  set(0x1c, uint32_t(a >> 32));
-        set(0x20, uint32_t(b));  set(0x24, uint32_t(b >> 32));
+        set(0x08, uint32_t(c1_eff)); set(0x0c, uint32_t(c1_eff >> 32));
+        set(0x10, uint32_t(c0_eff)); set(0x14, uint32_t(c0_eff >> 32));
+        set(0x18, uint32_t(a_eff));  set(0x1c, uint32_t(a_eff >> 32));
+        set(0x20, uint32_t(b_eff));  set(0x24, uint32_t(b_eff >> 32));
         set(0x14c, uint32_t(mmDCORE2_SYNC_MNGR_OBJS_BASE + sob_idx * 4));
         const bool diff_on = p.rt.impl().opt.mme_diff;
         auto& lastw = st.last[d.engine];
@@ -603,17 +836,17 @@ void DirectPlan::add_mme(const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64
             }
         }
         lastw.assign(w.begin(), w.end());
-        auto rec_mme = [&](int tag, uint32_t reg_lo, uint64_t init_a) {
+        auto rec_mme = [&](int tag, uint32_t reg_lo, uint64_t init_a, uint64_t addend) {
             if (tag < 0) return;
             const int64_t lo = find_reg_payload(st.cur[d.engine], scan_from, reg_lo);
             const int64_t hi = find_reg_payload(st.cur[d.engine], scan_from, reg_lo + 4);
             if (lo < 0 || hi < 0) throw std::runtime_error("direct_mme: MME patch reg not found");
-            p.patches[tag].push_back({stage_idx, chunk_idx, d.engine, uint32_t(lo), uint32_t(hi), init_a});
+            p.patches[tag].push_back({stage_idx, chunk_idx, d.engine, uint32_t(lo), uint32_t(hi), init_a, addend});
         };
-        rec_mme(patch_tags[0], 0xb018, a);
-        rec_mme(patch_tags[1], 0xb020, b);
-        rec_mme(patch_tags[2], 0xb010, c0);
-        rec_mme(patch_tags[3], 0xb008, c1);
+        rec_mme(patch_tags[0], 0xb018, a_eff, d.off_a);
+        rec_mme(patch_tags[1], 0xb020, b_eff, d.off_b);
+        rec_mme(patch_tags[2], 0xb010, c0_eff, d.off_c0);
+        rec_mme(patch_tags[3], 0xb008, c1_eff, d.off_c1);
         push_reg(st.cur[d.engine], 0xb004, 0x3ff, false, mme_mb);
         ++st.cnt[d.engine];
     }
@@ -650,10 +883,13 @@ void DirectPlan::add_mme_pair(const MmeTemplate& tmpl,
     const bool append_prev = (!p.mme_stage_break && wait_sob < 0 && !p.stages.empty() &&
                               p.stages.back().group == SCAL_MME_COMPUTE_GROUP &&
                               p.stages.back().dyn_set == nullptr &&
+                              !p.stages.back().cur.empty() &&
                               p.stages.back().engine_mask == kBothMask &&
                               p.stages.back().opt_id == p.next_opt_id &&
                               (p.next_opt_id < 0 || p.stages.back().sig_sob_rel == sig_sob));
     p.mme_stage_break = false;
+    p.mme_merge_stage = -1;
+    p.mme_merge_last_tick_stage = -1;
     if (!append_prev) {
         Impl::Stage st;
         st.group = SCAL_MME_COMPUTE_GROUP;
@@ -704,33 +940,39 @@ void DirectPlan::add_mme_pair(const MmeTemplate& tmpl,
                 st.fence_added[eng] = true;
             }
             if (st.tick_slot >= 0 && !st.tick_start_emitted[eng]) {
-                st.tick_locs.push_back({uint32_t(st.chunks.size()), eng,
+                st.tick_locs.push_back({stage_idx, uint32_t(st.chunks.size()), eng,
                                         uint32_t(st.cur[eng].size() + offsetof(packet_msg_long, addr)), false});
                 push_timestamp(st.cur[eng], tp_ptr->start_addr(uint32_t(st.tick_slot), eng), false, false);
                 st.tick_start_emitted[eng] = true;
             }
             const uint32_t chunk_idx = uint32_t(st.chunks.size());
             const size_t scan_from = st.cur[eng].size();
+            const uint64_t a_eff = a + d.off_a;
+            const uint64_t b_eff = b + d.off_b;
+            const uint64_t c_eff = c + d.off_c0;
+            validate_mme_addr_128b(a_eff, "A", "DirectPlan::add_mme_pair");
+            validate_mme_addr_128b(b_eff, "B", "DirectPlan::add_mme_pair");
+            validate_mme_addr_128b(c_eff, "C0", "DirectPlan::add_mme_pair");
             auto w = d.words;
             auto set = [&](uint32_t off, uint32_t val) { w[(off - 8) / 4] = val; };
             set(0x08, 0); set(0x0c, 0);
-            set(0x10, uint32_t(c)); set(0x14, uint32_t(c >> 32));
-            set(0x18, uint32_t(a)); set(0x1c, uint32_t(a >> 32));
-            set(0x20, uint32_t(b)); set(0x24, uint32_t(b >> 32));
+            set(0x10, uint32_t(c_eff)); set(0x14, uint32_t(c_eff >> 32));
+            set(0x18, uint32_t(a_eff)); set(0x1c, uint32_t(a_eff >> 32));
+            set(0x20, uint32_t(b_eff)); set(0x24, uint32_t(b_eff >> 32));
             set(0x14c, uint32_t(mmDCORE2_SYNC_MNGR_OBJS_BASE + sob_idx * 4));
             push_regs_bulk(st.cur[eng], 0xb008, w.data(), 182, false, pair_mb);
             st.last[eng].clear();
-            auto rec_mme = [&](int tag, uint32_t reg_lo, uint64_t init_a) {
+            auto rec_mme = [&](int tag, uint32_t reg_lo, uint64_t init_a, uint64_t addend) {
                 if (tag < 0) return;
                 const int64_t lo = find_reg_payload(st.cur[eng], scan_from, reg_lo);
                 const int64_t hi = find_reg_payload(st.cur[eng], scan_from, reg_lo + 4);
                 if (lo < 0 || hi < 0) throw std::runtime_error("direct_mme: MME pair patch reg not found");
-                p.patches[tag].push_back({stage_idx, chunk_idx, eng, uint32_t(lo), uint32_t(hi), init_a});
+                p.patches[tag].push_back({stage_idx, chunk_idx, eng, uint32_t(lo), uint32_t(hi), init_a, addend});
             };
-            rec_mme(pt[0], 0xb018, a);
-            rec_mme(pt[1], 0xb020, b);
-            rec_mme(pt[2], 0xb010, c);
-            rec_mme(pt[3], 0xb008, 0);
+            rec_mme(pt[0], 0xb018, a_eff, d.off_a);
+            rec_mme(pt[1], 0xb020, b_eff, d.off_b);
+            rec_mme(pt[2], 0xb010, c_eff, d.off_c0);
+            rec_mme(pt[3], 0xb008, 0, 0);
             push_reg(st.cur[eng], 0xb004, 0x3ff, false, pair_mb);
             ++st.cnt[eng];
         };
@@ -751,6 +993,10 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
         (!tensor_patch_tags.empty() && tensor_patch_tags.size() != tensors.size()) ||
         (!srf_patch_tags.empty() && srf_patch_tags.size() != srfs.size()))
         throw std::invalid_argument("direct_mme: bad TPC parameters");
+    validate_tpc_grid_launch(grid_sizes, split_dim, tpcs, tpc_start);
+    for (const auto& tv : tensors) {
+        (void)validate_tpc_tensor_desc(tv);
+    }
     if (override_fence >= 0 && override_fence != 2 && override_fence != 3)
         throw std::invalid_argument("direct_mme: override_fence must be 2 or 3");
     const uint32_t st_fence = (override_fence >= 0) ? uint32_t(override_fence) : p.fence_id;
@@ -870,20 +1116,22 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
                     }
                 }
             }
-            push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true, tpc_mb);
+            if (!(p.tpc_lean && tpc_cmd == 0u)) {
+                push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_cmd)), tpc_cmd, true, tpc_mb);
+            }
             if (st.tick_slot >= 0) {
                 // Emitted AFTER tensor/SRF bulk writes & tpc_cmd(eng_barrier=1) on ALL active cores with
                 // msg_barrier=0: zero patch-offset shift, zero HBM BRESP stall, and 0 blind spots on cores 1..22!
-                st.tick_locs.push_back({0u, i, uint32_t(progs[i].size() + offsetof(packet_msg_long, addr)), false});
+                st.tick_locs.push_back({stage_idx, 0u, i, uint32_t(progs[i].size() + offsetof(packet_msg_long, addr)), false});
                 push_timestamp(progs[i], tp_ptr->start_addr(uint32_t(st.tick_slot), i), false, false);
             }
             push_reg(progs[i], uint16_t(0xb000 + offsetof(gaudi2::block_tpc, tpc_execute)), 1, false, tpc_mb);
             if (st.tick_slot >= 0) {
-                st.tick_locs.push_back({0u, i, uint32_t(progs[i].size() + offsetof(packet_msg_long, addr)), true});
+                st.tick_locs.push_back({stage_idx, 0u, i, uint32_t(progs[i].size() + offsetof(packet_msg_long, addr)), true});
                 push_timestamp(progs[i], tp_ptr->end_addr(uint32_t(st.tick_slot), i), /*eng_barrier=*/true, /*msg_barrier=*/false);
                 did_tend = true;
             }
-            push_finish(progs[i], !did_tend, tpc_mb);
+            push_finish(progs[i], !did_tend && !p.tpc_lean, tpc_mb);
         } else {
             // Idle TPCs in a partitioned stage skip tpc_cmd and eng_barrier so concurrent kernels on
             // disjoint TPC partitions run in full hardware parallelism without draining each other!
@@ -903,6 +1151,59 @@ void DirectPlan::add_tpc_grid(uint64_t isa, std::span<const DirectTpcTensor> ten
             }
         }
     }
+    // tpc_merge: append this kernel to the merge target's ECB (causal-safe on same fence_id).
+    const bool can_start_merge = p.tpc_merge && p.lane == 0 && st.opt_id < 0;
+    if (!can_start_merge) {
+        p.tpc_merge_stage = -1;
+    } else {
+        bool fits = p.tpc_merge_stage >= 0 &&
+                    is_merge_causal_safe(p, p.tpc_merge_stage, SCAL_TPC_COMPUTE_GROUP, wait_sob, st_fence);
+        if (fits) {
+            const auto& tgt = p.stages[size_t(p.tpc_merge_stage)].chunks.back();
+            for (uint32_t i = 0; i < 24 && fits; ++i) {
+                fits = (tgt[i].size() - sizeof(packet_nop) + progs[i].size()) <= 8000u;
+            }
+        }
+        if (fits) {
+            const uint32_t tstage = uint32_t(p.tpc_merge_stage);
+            auto& tgs = p.stages[tstage];
+            auto& tgt = tgs.chunks.back();
+            const uint32_t tchunk = uint32_t(tgs.chunks.size() - 1u);
+            uint32_t base[24];
+            for (uint32_t i = 0; i < 24; ++i) {
+                tgt[i].resize(tgt[i].size() - sizeof(packet_nop));
+                base[i] = uint32_t(tgt[i].size());
+                tgt[i].insert(tgt[i].end(), progs[i].begin(), progs[i].end());
+            }
+            for (auto& [tag, locs] : p.patches) {
+                (void)tag;
+                for (auto& loc : locs) {
+                    if (loc.stage != stage_idx) continue;
+                    loc.stage = tstage;
+                    loc.chunk = tchunk;
+                    loc.off_lo += base[loc.engine];
+                    loc.off_hi += base[loc.engine];
+                }
+            }
+            for (auto& [tag, locs] : p.srf_patches) {
+                (void)tag;
+                for (auto& loc : locs) {
+                    if (loc.stage != stage_idx) continue;
+                    loc.stage = tstage;
+                    loc.chunk = tchunk;
+                    loc.off += base[loc.engine];
+                }
+            }
+            for (auto& loc : st.tick_locs) {
+                loc.stage = tstage;
+                loc.chunk = tchunk;
+                loc.off += base[loc.engine];
+            }
+            p.stages.push_back(std::move(st));  // phantom stage: no ECB of its own, only monitors + sig_events
+            return;
+        }
+        p.tpc_merge_stage = int(p.stages.size());
+    }
     st.chunks.push_back(std::move(progs));
     p.stages.push_back(std::move(st));
 }
@@ -918,13 +1219,21 @@ void DirectPlan::add_tpc(uint64_t isa, std::span<const DirectTpcTensor> tensors,
 void DirectPlan::patch_addr(int tag, uint64_t addr) {
     auto& p = *impl_;
     if (!p.prepared) throw std::logic_error("direct_mme: patch_addr before prepare()");
-    auto it = p.patches.find(tag);
-    if (it == p.patches.end()) return;
-    const uint32_t lo = uint32_t(addr);
-    const uint32_t hi = uint32_t(addr >> 32);
-    for (const auto& loc : it->second) {
+    const std::vector<Impl::PatchLoc>* locs = nullptr;
+    if (tag >= 0 && tag < Impl::kFastPatchTagLimit) {
+        const size_t ti = size_t(tag);
+        if (ti < p.patches_fast.size() && !p.patches_fast[ti].empty()) locs = &p.patches_fast[ti];
+    } else {
+        auto it = p.patches.find(tag);
+        if (it != p.patches.end()) locs = &it->second;
+    }
+    if (!locs) return;
+    for (const auto& loc : *locs) {
+        const uint64_t eff = addr + loc.addend;
+        const uint32_t lo = uint32_t(eff);
+        const uint32_t hi = uint32_t(eff >> 32);
         if (p.stages[loc.stage].group == SCAL_MME_COMPUTE_GROUP) {
-            validate_mme_addr_128b(addr, "patched", "DirectPlan::patch_addr");
+            validate_mme_addr_128b(eff, "patched", "DirectPlan::patch_addr");
         }
         auto& ecb = p.stages[loc.stage].ecbs[loc.chunk];
         const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
@@ -945,9 +1254,16 @@ void DirectPlan::patch_addr(int tag, uint64_t addr) {
 void DirectPlan::patch_addr_delta(int tag, int64_t delta) {
     auto& p = *impl_;
     if (!p.prepared) throw std::logic_error("direct_mme: patch_addr_delta before prepare()");
-    auto it = p.patches.find(tag);
-    if (it == p.patches.end()) return;
-    for (const auto& loc : it->second) {
+    const std::vector<Impl::PatchLoc>* locs = nullptr;
+    if (tag >= 0 && tag < Impl::kFastPatchTagLimit) {
+        const size_t ti = size_t(tag);
+        if (ti < p.patches_fast.size() && !p.patches_fast[ti].empty()) locs = &p.patches_fast[ti];
+    } else {
+        auto it = p.patches.find(tag);
+        if (it != p.patches.end()) locs = &it->second;
+    }
+    if (!locs) return;
+    for (const auto& loc : *locs) {
         const uint64_t addr = uint64_t(int64_t(loc.init_addr) + delta);
         if (p.stages[loc.stage].group == SCAL_MME_COMPUTE_GROUP) {
             validate_mme_addr_128b(addr, "patched_delta", "DirectPlan::patch_addr_delta");
@@ -973,9 +1289,16 @@ void DirectPlan::patch_addr_delta(int tag, int64_t delta) {
 void DirectPlan::patch_srf(int tag, uint32_t val) {
     auto& p = *impl_;
     if (!p.prepared) throw std::logic_error("direct_mme: patch_srf before prepare()");
-    auto it = p.srf_patches.find(tag);
-    if (it == p.srf_patches.end()) return;
-    for (const auto& loc : it->second) {
+    const std::vector<Impl::SrfPatchLoc>* locs = nullptr;
+    if (tag >= 0 && tag < Impl::kFastPatchTagLimit) {
+        const size_t ti = size_t(tag);
+        if (ti < p.srf_patches_fast.size() && !p.srf_patches_fast[ti].empty()) locs = &p.srf_patches_fast[ti];
+    } else {
+        auto it = p.srf_patches.find(tag);
+        if (it != p.srf_patches.end()) locs = &it->second;
+    }
+    if (!locs) return;
+    for (const auto& loc : *locs) {
         auto& ecb = p.stages[loc.stage].ecbs[loc.chunk];
         const size_t base_off = size_t(ecb.engine_offsets[loc.engine]);
         uint32_t old_val = 0;
@@ -1056,8 +1379,19 @@ void DirectPlan::prepare() {
     {
         const auto rep = audit_sync_manager(~uint64_t(0));
         if (!rep.ok) {
-            std::string msg = "direct_mme: Sync-Manager audit failed:";
+            std::string msg = "direct_mme: Sync-Manager audit failed (tag=" + p.prof_tag + ", stages=" + std::to_string(p.stages.size()) + "):";
             for (const auto& e : rep.errors) msg += "\n  - " + e;
+            for (size_t i = 0; i < p.stages.size(); ++i) {
+                const auto& st = p.stages[i];
+                msg += "\n  [#" + std::to_string(i) + (st.group == SCAL_MME_COMPUTE_GROUP ? " MME" : " TPC") +
+                       " mask=" + std::to_string(st.engine_mask) +
+                       " wait=" + std::to_string(st.wait_sob) + "@" + std::to_string(st.wait_target) +
+                       " sigs=";
+                for (const auto& ev : st.sig_events) {
+                    msg += std::to_string(ev.sob_rel) + ":" + std::to_string(ev.credits) + ",";
+                }
+                msg += "]";
+            }
             throw std::runtime_error(msg);
         }
     }
@@ -1102,20 +1436,24 @@ void DirectPlan::prepare() {
     };
     size_t num_ecbs = 0;
     size_t total_code = 0;
+    // Pass 1: emit barrier-free t_end timestamps while all merge-target cur[] buffers are still open.
     for (int si = 0; si < int(p.stages.size()); ++si) {
         auto& st = p.stages[size_t(si)];
         if (st.group == SCAL_MME_COMPUTE_GROUP && st.dyn_set == nullptr) {
             if (st.tick_slot >= 0 && allow_async_tick) {
-                // Zero-stall DAG rule: emit eng_barrier=1 t_end on the last static MME stage OR any
-                // MME stage whose successor static MME transitively depends on it via an intervening SOB
-                // (preserving authentic zero-stall shadow-register prefetch for truly back-to-back MMEs!).
-                if (mme_tend_is_barrier_free(si)) {
-                    for (uint32_t e = 0; e < 2; ++e) {
-                        if (st.tick_start_emitted[e]) {
-                            st.tick_locs.push_back({uint32_t(st.chunks.size()), e,
-                                                    uint32_t(st.cur[e].size() + offsetof(packet_msg_long, addr)), true});
-                            push_timestamp(st.cur[e], s.tick_prof->end_addr(uint32_t(st.tick_slot), e),
-                                           /*eng_barrier=*/true, /*msg_barrier=*/false);
+                if (mme_tend_is_barrier_free(si) && (st.tick_start_emitted[0] || st.tick_start_emitted[1])) {
+                    const uint32_t tstage = st.cur.empty()
+                                                ? (!st.tick_locs.empty() ? st.tick_locs[0].stage : uint32_t(si))
+                                                : uint32_t(si);
+                    auto& target_st = p.stages[size_t(tstage)];
+                    if (!target_st.cur.empty()) {
+                        for (uint32_t e = 0; e < 2; ++e) {
+                            if (st.tick_start_emitted[e]) {
+                                st.tick_locs.push_back({tstage, uint32_t(target_st.chunks.size()), e,
+                                                        uint32_t(target_st.cur[e].size() + offsetof(packet_msg_long, addr)), true});
+                                push_timestamp(target_st.cur[e], s.tick_prof->end_addr(uint32_t(st.tick_slot), e),
+                                               /*eng_barrier=*/true, /*msg_barrier=*/false);
+                            }
                         }
                     }
                 }
@@ -1126,7 +1464,14 @@ void DirectPlan::prepare() {
                     sm.active_engines = ((st.engine_mask & 1u) ? 1u : 0u) + ((st.engine_mask & 2u) ? 1u : 0u);
                 }
             }
-            st.flush_mme_chunk(/*msg_barrier=*/(st.tick_slot < 0));
+        }
+    }
+    // Pass 2: flush non-empty MME cur[] buffers and build ECBs (skipping phantom merged stages).
+    for (int si = 0; si < int(p.stages.size()); ++si) {
+        auto& st = p.stages[size_t(si)];
+        if (st.group == SCAL_MME_COMPUTE_GROUP && st.dyn_set == nullptr && !st.cur.empty()) {
+            const bool mb = (st.tick_slot < 0) && !(p.mme_merge && allow_async_tick);
+            st.flush_mme_chunk(/*msg_barrier=*/mb);
         }
         st.ecbs.reserve(st.chunks.size());
         for (const auto& ch : st.chunks) {
@@ -1137,6 +1482,9 @@ void DirectPlan::prepare() {
             ++num_ecbs;
             st.ecbs.push_back(std::move(ecb));
         }
+    }
+    if (s.code_pool_alloc && total_code > 0u) {
+        (void)s.code_pool_alloc->ensure_headroom(total_code);
     }
     const int rc_h = scal_allocate_aligned_buffer(s.host_pool, num_ecbs * 512, 256, &p.plan_meta);
     const int rc_d = rc_h ? 0 : scal_allocate_aligned_buffer(s.hbm_pool, total_code, 256, &p.plan_code);
@@ -1151,6 +1499,10 @@ void DirectPlan::prepare() {
     p.code_bytes = total_code;
     p.meta_bytes = num_ecbs * 512ull;
     p.pool_use = s.pool_use;
+    p.code_pool_alloc = s.code_pool_alloc;
+    if (p.code_pool_alloc && total_code > 0u) {
+        p.code_pool_alloc->on_alloc(total_code, /*is_plan=*/true);
+    }
     s.pool_use->code.fetch_add(total_code, std::memory_order_relaxed);
     s.pool_use->meta += p.meta_bytes;
     ++s.pool_use->plans;
@@ -1243,12 +1595,51 @@ void DirectPlan::prepare() {
         }
     }
     flush_cfg();
+
+    // P2-C: Build the O(1) flat patch tables once (mirrors every in-range map entry so the hot
+    // patch path never touches std::map for tags in [0, kFastPatchTagLimit)).
+    p.patches_fast.clear();
+    p.srf_patches_fast.clear();
+    for (const auto& [tag, locs] : p.patches) {
+        if (tag < 0 || tag >= Impl::kFastPatchTagLimit) continue;
+        if (size_t(tag) >= p.patches_fast.size()) p.patches_fast.resize(size_t(tag) + 1u);
+        p.patches_fast[size_t(tag)] = locs;
+    }
+    for (const auto& [tag, locs] : p.srf_patches) {
+        if (tag < 0 || tag >= Impl::kFastPatchTagLimit) continue;
+        if (size_t(tag) >= p.srf_patches_fast.size()) p.srf_patches_fast.resize(size_t(tag) + 1u);
+        p.srf_patches_fast[size_t(tag)] = locs;
+    }
 }
 
+
+uint64_t DirectPlan::code_bytes() const noexcept {
+    return impl_->code_bytes;
+}
+
+void DirectPlan::pin_inflight() noexcept {
+    impl_->in_flight_pins.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void DirectPlan::unpin_inflight() noexcept {
+    uint32_t prev = impl_->in_flight_pins.load(std::memory_order_relaxed);
+    while (prev > 0u &&
+           !impl_->in_flight_pins.compare_exchange_weak(prev, prev - 1u, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+bool DirectPlan::is_inflight() const noexcept {
+    return impl_->in_flight_pins.load(std::memory_order_acquire) > 0u;
+}
 
 double DirectPlan::run() {
     auto& p = *impl_;
     if (!p.prepared) prepare();
+    struct SinglePin {
+        DirectPlan* pl;
+        explicit SinglePin(DirectPlan* x) noexcept : pl(x) { pl->pin_inflight(); }
+        ~SinglePin() { pl->unpin_inflight(); }
+    } pin(this);
     auto& s = p.rt.impl();
     if (p.any_dirty) {
         DirectPlan* self = this;

@@ -24,7 +24,7 @@
 #include <sys/syscall.h>
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
-#define G2M_HAS_IO_URING 1
+#define URING_BATCH_READER_HAS_IO_URING 1
 #endif
 #endif
 
@@ -61,7 +61,7 @@ ssize_t pread_exact_loop(int fd, void* dst, size_t n, uint64_t off) {
     return ssize_t(got);
 }
 
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
 struct RawRing {
     int ring_fd = -1;
     void* sq_ptr = nullptr;
@@ -310,7 +310,7 @@ struct UringBatchReader::WorkerPool {
     bool cur_direct = false;
 
     std::vector<std::thread> workers;
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     std::vector<RawRing> rings;
 #endif
 
@@ -340,8 +340,16 @@ struct UringBatchReader::WorkerPool {
                 const uint64_t len_a = align_up_u64(pref + r.len, a);
                 if (len_a > scratch_cap) {
                     std::free(scratch);
-                    scratch_cap = size_t(align_up_u64(len_a, 4096));
-                    scratch = static_cast<uint8_t*>(alloc_aligned_4k(scratch_cap));
+                    scratch = nullptr;
+                    scratch_cap = 0;
+                    const size_t new_cap = size_t(align_up_u64(len_a, 4096));
+                    scratch = static_cast<uint8_t*>(alloc_aligned_4k(new_cap));
+                    if (!scratch) {
+                        r.ok = false;
+                        ++fails;
+                        continue;
+                    }
+                    scratch_cap = new_cap;
                 }
                 const ssize_t got = pread_exact_loop(r.fd, scratch, size_t(len_a), off_a);
                 if (got >= ssize_t(pref + r.len)) {
@@ -362,11 +370,14 @@ struct UringBatchReader::WorkerPool {
         return fails;
     }
 
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     size_t exec_uring_slice(RawRing& ring, BatchReadReq* reqs, const uint32_t* order, size_t b, size_t e,
                             bool use_direct) {
         const size_t n = e - b;
         if (n == 0) return 0;
+        if (ring.ring_fd < 0) {
+            return exec_pread_slice(reqs, order, b, e, use_direct);
+        }
         const uint32_t q = ring.q_entries;
         struct Inflight {
             uint32_t start_k;
@@ -381,6 +392,37 @@ struct UringBatchReader::WorkerPool {
 
         size_t issued = 0, done = 0, fails = 0, fb_preads = 0;
         uint64_t ok_reads = 0, ok_bytes = 0, coal_l = 0, fbuf_l = 0, ffile_l = 0;
+        uint32_t submitted_in_flight = 0;
+
+        auto reap_cqe = [&](const io_uring_cqe& cqe) {
+            const uint32_t s = uint32_t(cqe.user_data);
+            if (s >= q) return;
+            const Inflight inf = meta[s];
+            for (uint32_t m = 0; m < inf.count; ++m) {
+                const uint32_t ri = order ? order[inf.start_k + m] : (inf.start_k + m);
+                BatchReadReq& r = reqs[ri];
+                const uint64_t sub_off = r.file_offset - inf.off_a;
+                if (cqe.res >= int32_t(sub_off + r.len)) {
+                    if (inf.used_bounce) {
+                        std::memcpy(r.dst, ring.bounce + size_t(s) * ring.slot_bytes + sub_off, r.len);
+                    }
+                    r.ok = true;
+                    ++ok_reads;
+                    ok_bytes += r.len;
+                } else if (cqe.res == -EAGAIN || cqe.res == -EINTR || cqe.res > 0) {
+                    // Retry short read / EAGAIN via exact pread so EOF tails & partial reads are never corrupt!
+                    ++fb_preads;
+                    const size_t one_fail = exec_pread_slice(reqs, &ri, 0, 1, inf.used_bounce);
+                    fails += one_fail;
+                } else {
+                    r.ok = false;
+                    ++fails;
+                }
+            }
+            free_slots.push_back(s);
+            done += inf.count;
+            if (submitted_in_flight > 0) --submitted_in_flight;
+        };
 
         while (done < n) {
             uint32_t to_submit = 0;
@@ -447,37 +489,28 @@ struct UringBatchReader::WorkerPool {
                 min_comp = std::min<uint32_t>(16u, std::max<uint32_t>(1u, in_flight / 4u));
             }
             min_comp = std::min<uint32_t>(min_comp, in_flight);
-            if (ring.enter(to_submit, min_comp, IORING_ENTER_GETEVENTS) < 0) {
-                // Unexpected ring error: break out and finish uncompleted entries synchronously via pread.
+            const int submitted_rc = ring.enter(to_submit, min_comp, IORING_ENTER_GETEVENTS);
+            if (submitted_rc < 0) {
+                // Drain any already-submitted CQEs cleanly before tearing down the errored ring,
+                // so no stale CQEs or in-flight kernel DMA can corrupt fallback preads or future calls.
+                io_uring_cqe cqe{};
+                while (ring.pop_cqe(cqe)) reap_cqe(cqe);
+                while (submitted_in_flight > 0) {
+                    if (ring.enter(0, 1, IORING_ENTER_GETEVENTS) < 0) break;
+                    bool got_any = false;
+                    while (ring.pop_cqe(cqe)) {
+                        reap_cqe(cqe);
+                        got_any = true;
+                    }
+                    if (!got_any) break;
+                }
+                ring.close();
                 break;
             }
+            submitted_in_flight += uint32_t(submitted_rc);
             io_uring_cqe cqe{};
             while (ring.pop_cqe(cqe)) {
-                const uint32_t s = uint32_t(cqe.user_data);
-                const Inflight inf = meta[s];
-                for (uint32_t m = 0; m < inf.count; ++m) {
-                    const uint32_t ri = order ? order[inf.start_k + m] : (inf.start_k + m);
-                    BatchReadReq& r = reqs[ri];
-                    const uint64_t sub_off = r.file_offset - inf.off_a;
-                    if (cqe.res >= int32_t(sub_off + r.len)) {
-                        if (inf.used_bounce) {
-                            std::memcpy(r.dst, ring.bounce + size_t(s) * ring.slot_bytes + sub_off, r.len);
-                        }
-                        r.ok = true;
-                        ++ok_reads;
-                        ok_bytes += r.len;
-                    } else if (cqe.res == -EAGAIN || cqe.res == -EINTR || cqe.res > 0) {
-                        // Retry short read / EAGAIN via exact pread so EOF tails & partial reads are never corrupt!
-                        ++fb_preads;
-                        const size_t one_fail = exec_pread_slice(reqs, &ri, 0, 1, inf.used_bounce);
-                        fails += one_fail;
-                    } else {
-                        r.ok = false;
-                        ++fails;
-                    }
-                }
-                free_slots.push_back(s);
-                done += inf.count;
+                reap_cqe(cqe);
             }
         }
         // Fallback safety for any untouched entries if ring.enter failed early.
@@ -576,7 +609,7 @@ void UringBatchReader::init(BatchIoEngine engine, uint32_t qd_per_worker, int nu
     pool_->qd = qd_;
     pool_->default_align = default_align_;
 
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     if (engine == BatchIoEngine::kAuto || engine == BatchIoEngine::kUring) {
         pool_->rings.resize(size_t(num_workers_));
         bool all_ok = true;
@@ -631,7 +664,7 @@ void UringBatchReader::init(BatchIoEngine engine, uint32_t qd_per_worker, int nu
                     const size_t b = (n * size_t(w)) / size_t(pool_->n_workers);
                     const size_t e = (n * size_t(w + 1)) / size_t(pool_->n_workers);
                     if (b < e) {
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
                         if (pool_->use_uring) {
                             (void)pool_->exec_uring_slice(pool_->rings[size_t(w)], reqs, ord, b, e, direct);
                         } else {
@@ -674,7 +707,7 @@ size_t UringBatchReader::read_batch(BatchReadReq* reqs, size_t n, bool use_direc
 
     // Small batch fast path: 1 ring roundtrip on caller thread (zero thread wakeup overhead!).
     if (n <= qd_ || pool_->workers.empty()) {
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
         if (pool_->use_uring) {
             return pool_->exec_uring_slice(pool_->rings[0], reqs, nullptr, 0, n, use_direct);
         }
@@ -703,7 +736,7 @@ size_t UringBatchReader::read_batch(BatchReadReq* reqs, size_t n, bool use_direc
 
     const size_t e0 = n / size_t(pool_->n_workers);
     if (e0 > 0) {
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
         if (pool_->use_uring) {
             (void)pool_->exec_uring_slice(pool_->rings[0], reqs, order.data(), 0, e0, use_direct);
         } else {
@@ -727,7 +760,7 @@ size_t UringBatchReader::read_batch(BatchReadReq* reqs, size_t n, bool use_direc
 void UringBatchReader::register_files(const int* fds, size_t n) {
     if (!pool_ || !fds || n == 0) return;
     std::lock_guard<std::mutex> call_lk(pool_->call_mu);
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     if (pool_->use_uring) {
         for (auto& r : pool_->rings) r.register_files(fds, n);
     }
@@ -735,7 +768,7 @@ void UringBatchReader::register_files(const int* fds, size_t n) {
 }
 
 bool UringBatchReader::using_fixed_buffers() const noexcept {
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     if (pool_ && pool_->use_uring && !pool_->rings.empty()) {
         return pool_->rings[0].has_fixed_buf;
     }
@@ -744,7 +777,7 @@ bool UringBatchReader::using_fixed_buffers() const noexcept {
 }
 
 bool UringBatchReader::using_fixed_files() const noexcept {
-#if defined(G2M_HAS_IO_URING)
+#if defined(URING_BATCH_READER_HAS_IO_URING)
     if (pool_ && pool_->use_uring && !pool_->rings.empty()) {
         return pool_->rings[0].has_fixed_files;
     }

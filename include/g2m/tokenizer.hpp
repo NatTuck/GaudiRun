@@ -28,17 +28,22 @@ public:
 
     int32_t bos_id() const { return bos_id_; }
     int32_t eos_id() const { return eos_id_; }
+    bool is_tekken() const { return tekken_; }
 
 private:
     void bpe(const std::string& word, std::vector<int32_t>& out) const;
+    void bpe_tekken(const std::string& word, std::vector<int32_t>& out) const;
 
     std::unordered_map<std::string, int32_t> vocab_;
     std::unordered_map<std::string, int32_t> ranks_;
+    std::unordered_map<std::string, int32_t> raw_bytes_to_id_;
     std::vector<std::string> bytes_;
     std::vector<bool> special_;
     std::vector<std::pair<std::string, int32_t>> added_;
     std::array<std::vector<std::pair<std::string, int32_t>>, 256> added_by_first_;
     std::vector<std::string> regexes_;
+    bool tekken_ = false;
+    int32_t tekken_offset_ = 0;
     bool ignore_merges_ = false;
     int32_t bos_id_ = 0;
     int32_t eos_id_ = 1;
@@ -49,7 +54,7 @@ private:
 class Detokenizer {
 public:
     explicit Detokenizer(const Tokenizer& tok, bool skip_special = false) : tok_(tok), skip_(skip_special) {}
-    std::string push(int32_t id);
+    std::string push(int32_t id, bool force_keep = false);
     std::string flush();
 
 private:

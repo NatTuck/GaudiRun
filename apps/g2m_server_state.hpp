@@ -72,7 +72,7 @@ struct ServerRuntimeContext {
     int c1_t12_max_pos = 0;
     bool leviathan_draft = false;
     bool adaptive_dspark = false;
-    float default_temperature = 0.0f;
+    float default_temperature = 1.0f;
     float default_top_p = 1.0f;
     std::string api_key;
     int max_queue = 64;
@@ -92,15 +92,16 @@ struct ServerRuntimeContext {
     std::vector<PendingDelivery> deliv_q;
     bool stop_deliv = false;
 
-    // Gauges & counters
-    std::atomic<int> active_gauge{0};
-    std::atomic<int> pending_gauge{0};
+    // Gauges & counters (backed by L2 FrontendCounters for zero-drift HTTP route sharing)
+    FrontendCounters fe_counters{};
+    std::atomic<int>& active_gauge = fe_counters.active_gauge;
+    std::atomic<int>& pending_gauge = fe_counters.pending_gauge;
     std::atomic<int64_t> active_kv_tokens_gauge{0};
     std::atomic<uint64_t> recent_gen_tps_bits{0};
     std::atomic<int64_t> last_decode_ns{0};
     std::atomic<int> low_accept_gauge{0};
     std::atomic<int> spec_paused_gauge{0};
-    std::atomic<uint64_t> req_counter{0};
+    std::atomic<uint64_t>& req_counter = fe_counters.req_counter;
     std::atomic<uint64_t> total_prompt_tokens{0};
     std::atomic<uint64_t> total_gen_tokens{0};
     std::atomic<uint64_t> total_decode_steps{0};
@@ -143,15 +144,15 @@ struct ServerRuntimeContext {
     std::atomic<uint64_t> c1_tree_n12_steps{0};
     std::atomic<uint64_t> total_mtp_verify_tokens{0};
     std::atomic<uint64_t> total_mtp_verify_slots{0};
-    std::atomic<uint64_t> req_done_stop{0};
-    std::atomic<uint64_t> req_done_tool_calls{0};
-    std::atomic<uint64_t> req_done_length{0};
-    std::atomic<uint64_t> req_done_abort{0};
-    std::atomic<uint64_t> req_rejected_429{0};
-    std::atomic<uint64_t> ttft_us_sum{0};
-    std::atomic<uint64_t> ttft_count{0};
-    std::atomic<uint64_t> wall_us_sum{0};
-    std::atomic<uint64_t> wall_count{0};
+    std::atomic<uint64_t>& req_done_stop = fe_counters.req_done_stop;
+    std::atomic<uint64_t>& req_done_tool_calls = fe_counters.req_done_tool_calls;
+    std::atomic<uint64_t>& req_done_length = fe_counters.req_done_length;
+    std::atomic<uint64_t>& req_done_abort = fe_counters.req_done_abort;
+    std::atomic<uint64_t>& req_rejected_429 = fe_counters.req_rejected_429;
+    std::atomic<uint64_t>& ttft_us_sum = fe_counters.ttft_us_sum;
+    std::atomic<uint64_t>& ttft_count = fe_counters.ttft_count;
+    std::atomic<uint64_t>& wall_us_sum = fe_counters.wall_us_sum;
+    std::atomic<uint64_t>& wall_count = fe_counters.wall_count;
     std::atomic<uint64_t> cb_trips_total{0};
     std::atomic<uint64_t> cb_nudges_total{0};
 
@@ -242,7 +243,8 @@ struct ServerRuntimeContext {
 
 void run_delivery_loop(ServerRuntimeContext& ctx);
 void run_scheduler_loop(ServerRuntimeContext& ctx);
-void register_server_routes(httplib::Server& svr, ServerRuntimeContext& ctx);
+void dsv41_populate_health(ServerRuntimeContext& ctx, ojson& j);
+void dsv41_append_prometheus_metrics(ServerRuntimeContext& ctx, std::string& m);
 
 }  // namespace srv_detail
 }  // namespace g2m

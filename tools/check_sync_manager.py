@@ -65,11 +65,12 @@ def audit_scal_json() -> list[str]:
 
 def audit_src_calls() -> list[str]:
     errs: list[str] = []
-    direct_mme = (ROOT / "src" / "direct_mme.cpp").read_text(encoding="utf-8", errors="ignore")
-    if "kReservedChainMons = 11" not in direct_mme:
-        errs.append("src/direct_mme.cpp missing expected kReservedChainMons = 11")
-    if "audit_sync_manager(" not in direct_mme:
-        errs.append("src/direct_mme.cpp DirectPlan::prepare() not wired to audit_sync_manager()")
+    direct_mme_hdr = (ROOT / "src" / "direct_mme_internal.hpp").read_text(encoding="utf-8", errors="ignore")
+    direct_mme_emit = (ROOT / "src" / "direct_mme_emit.cpp").read_text(encoding="utf-8", errors="ignore")
+    if "kReservedChainMons = 11" not in direct_mme_hdr:
+        errs.append("src/direct_mme_internal.hpp missing expected kReservedChainMons = 11")
+    if "audit_sync_manager(" not in direct_mme_emit:
+        errs.append("src/direct_mme_emit.cpp DirectPlan::prepare() not wired to audit_sync_manager()")
 
     # Scan SobTracker.add_tpc/add_mme/add_* literal calls for obvious static mistakes
     for cpp in sorted((ROOT / "src").glob("*.cpp")):

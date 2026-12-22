@@ -2260,6 +2260,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
                 tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
                 if (ring_credits > 0) rt_.wait_host_credits(ring_credits);
                 tpc->synchronize();
+                last_verify_has_sparse_ = true;
                 Dsv41VerifyResult res;
                 res.target_tokens.assign(size_t(K), 0);
                 c1_kcap_stats_.step_done();
@@ -2295,6 +2296,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             Dsv41VerifyResult res;
             res.target_tokens.resize(size_t(K));
             rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(K * 4));
+            last_verify_has_sparse_ = false;
             if (gather_sparse_topk) gather_tp4_verify_topk(K);
             c1_kcap_stats_.step_done();
             c1_commit_pending_ = false;
@@ -2939,6 +2941,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
             tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
             tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
             tpc->synchronize();
+            last_verify_has_sparse_ = true;
             Dsv41VerifyResult res;
             res.target_tokens.assign(kVerifyK, 0);
             res.verify_ms = now_ms() - t0;
@@ -2961,6 +2964,7 @@ Dsv41VerifyResult Dsv41Engine::dspark_verify_c1_gen_tree(const SpecTreeTopology&
         Dsv41VerifyResult res;
         res.target_tokens.resize(kVerifyK);
         rt_.pdma_d2h_sync(sc_.dfly_out_toks, res.target_tokens.data(), uint32_t(kVerifyK * 4));
+        last_verify_has_sparse_ = false;
         if (gather_sparse_topk) gather_tp4_verify_topk(kVerifyK);
         res.verify_ms = now_ms() - t0;
         return res;
@@ -3320,6 +3324,7 @@ void Dsv41Engine::dspark_commit_c1_t12(int start_pos, int committed) {
     for (int k = 0; k < 12; ++k) cpos[k] = (k < committed) ? (start_pos + k) : -1;
     if (int(comp_hist_[0].size()) > npos) comp_hist_[0].resize(size_t(npos));
     if (committed > 0) set_slot_kv_seq_len(0, npos);
+    if (host_kv_.enabled()) host_kv_.truncate_slot_valid_len(0, npos);
 
     if (use_c1_chain_commit_ && rt_.chain_enabled()) {
         DirectRuntime::PdmaH2D h2ds[3] = {

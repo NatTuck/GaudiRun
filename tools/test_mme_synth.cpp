@@ -1,0 +1,1921 @@
+// L0 CPU + L1 Silicon validation for the ICD-V2-1 native MME descriptor synthesizer
+// (MmeTemplate::synthesize / select_geometry / count_activations).
+//
+//   ./test_mme_synth                              # L0 CPU structural matrix (zero card access)
+//   ./test_mme_synth --silicon [--module N]       # L1 silicon numerical correctness
+//   ./test_mme_synth --p02-silicon [--module N]   # L2 draft FP8 lm_head silicon parity (12 templates)
+//   ./test_mme_synth --silicon --compare-dir DIR  # L1 + dump-loaded vs synthesized perf table
+//
+// SPDX-License-Identifier: Apache-2.0
+#include "g2m/direct_mme.hpp"
+#include "g2m/graph.hpp"
+#include "g2m/runtime.hpp"
+
+// Wave M5-P0.1 template tables (g2m::m5_detail) are header-only in src/, so no extra
+// link dependency is needed; test_mme_synth only puts include/ + third_party/ on its
+// include path, hence the source-relative include.
+#include "../src/mistral5_mme_synth.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifndef G2M_SOURCE_DIR
+#define G2M_SOURCE_DIR "."
+#endif
+
+namespace {
+
+using g2m::DType;
+using g2m::GemmParams;
+using g2m::MmeGeometry;
+using g2m::MmeTemplate;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool cond, const std::string& what) {
+    ++g_checks;
+    if (!cond) {
+        ++g_failures;
+        std::fprintf(stderr, "[FAIL] %s\n", what.c_str());
+        std::fflush(stderr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+DType dtype_from_tag(const std::string& t) {
+    if (t == "BF16") return DType::BF16;
+    if (t == "F16") return DType::F16;
+    if (t == "F32") return DType::F32;
+    if (t == "F8") return DType::F8;
+    if (t == "F8_152") return DType::F8_152;
+    throw std::invalid_argument("unknown dtype tag: " + t);
+}
+
+const char* dtype_tag(DType d) {
+    switch (d) {
+        case DType::BF16:   return "BF16";
+        case DType::F16:    return "F16";
+        case DType::F32:    return "F32";
+        case DType::F8:     return "F8";
+        case DType::F8_152: return "F8_152";
+        default:            return "?";
+    }
+}
+
+GemmParams make_params(uint32_t M, uint32_t K, uint32_t N, DType in, DType out,
+                       bool tb, const std::string& name) {
+    GemmParams p;
+    p.M = M;
+    p.K = K;
+    p.N = N;
+    p.dtype_in = in;
+    p.dtype_out = out;
+    p.trans_b = tb;
+    p.name = name;
+    if (in == DType::F8) {
+        p.fp8_bias_a = 7;
+        p.fp8_bias_b = 7;
+    }
+    if (in == DType::F8_152) {
+        p.fp8_bias_a = 15;
+        p.fp8_bias_b = 15;
+    }
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// L0 CPU structural invariants
+// ---------------------------------------------------------------------------
+
+void run_structural_case(const GemmParams& p, bool expect_throw = false) {
+    const std::string tag = p.name.empty() ? "<unnamed>" : p.name;
+    if (expect_throw) {
+        bool threw = false;
+        try {
+            (void)MmeTemplate::synthesize(p);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "L0 " + tag + ": expected synthesize() to throw");
+        return;
+    }
+
+    const MmeTemplate t = MmeTemplate::synthesize(p);
+    check(!t.descs.empty(), "L0 " + tag + ": descs non-empty");
+
+    uint32_t sigs = 0;
+    bool engines_ok = true;
+    std::vector<uint32_t> acts;
+    for (const auto& d : t.descs) {
+        if (d.signals()) ++sigs;
+        if ((d.off_a & 127ull) || (d.off_b & 127ull) ||
+            (d.off_c0 & 127ull) || (d.off_c1 & 127ull)) {
+            check(false, "L0 " + tag + ": 128B-aligned off_* violated");
+        }
+        bool first8_zero = true;
+        for (size_t i = 0; i < 8; ++i) {
+            if (d.words[i] != 0u) first8_zero = false;
+        }
+        if (!first8_zero) check(false, "L0 " + tag + ": words[0..7] must be 0 (base_addr)");
+        if (std::find(acts.begin(), acts.end(), d.act) == acts.end()) acts.push_back(d.act);
+        if (p.single_engine0 && d.engine != 0u) engines_ok = false;
+    }
+    check(sigs == t.signal_count, "L0 " + tag + ": signal_count matches sum(d.signals())");
+    check(t.signal_count > 0u, "L0 " + tag + ": signal_count > 0");
+    check(acts.size() == MmeTemplate::count_activations(p),
+          "L0 " + tag + ": count_activations matches unique act count");
+    if (p.single_engine0) {
+        check(engines_ok && t.engine_mask == 1u,
+              "L0 " + tag + ": single_engine0 => engine_mask==1 && all engine==0");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L0 CPU: Wave M5-P0.1 native macro-chunk prefill + Rolling-SRAM MoE big tiles
+// ---------------------------------------------------------------------------
+// Host-only (zero card access): exercises g2m::m5_detail::synthesize_m5_text_mme_templates()
+// and validates the 111 templates Wave M5-P0.1 appends on top of the 432 baseline ones.
+void run_l0_m5_p01_templates() {
+    std::unordered_map<std::string, MmeTemplate> mme;
+    g2m::m5_detail::synthesize_m5_text_mme_templates(mme);
+
+    // 432 baseline (420 manifest + 12 Wave V2.1b) + 111 Wave M5-P0.1 + 12 Wave M5-P0.2 = 555.
+    check(mme.size() == 555u,
+          "L0 P0-1: 555 Mistral 5 text MME templates synthesized (got " +
+              std::to_string(mme.size()) + ")");
+
+    // Enumerate the 111 Wave M5-P0.1 names: 15 unsharded + 72 sharded + 24 SRAM MoE tiles.
+    const std::array<uint32_t, 3> prefill_ts = {512u, 2048u, 4096u};
+    const std::array<uint32_t, 3> tps = {1u, 2u, 4u};
+    const std::array<uint32_t, 4> sram_ms = {96u, 128u, 192u, 256u};
+    std::vector<std::string> p01_names;
+    p01_names.reserve(111u);
+    for (uint32_t T : prefill_ts) {
+        const std::string pfx = "m5_t" + std::to_string(T) + "_";
+        for (const char* sfx : {"gdp_db", "idx_wkw", "moe_gate", "moe_down", "moe_up"}) {
+            p01_names.push_back(pfx + sfx);
+        }
+    }
+    for (uint32_t tp : tps) {
+        for (uint32_t T : prefill_ts) {
+            const std::string pfx =
+                (tp == 1u) ? ("m5_t" + std::to_string(T) + "_")
+                           : ("m5_tp" + std::to_string(tp) + "_t" + std::to_string(T) + "_");
+            for (const char* sfx : {"gdp_qkvg_f8", "gdp_wo", "mqa_qkv", "mqa_wo",
+                                    "dense_w1_f8", "dense_w2", "sh_w1_f8", "sh_w2"}) {
+                p01_names.push_back(pfx + sfx);
+            }
+        }
+    }
+    for (uint32_t tp : tps) {
+        for (uint32_t m : sram_ms) {
+            const std::string pfx = "m5_tp" + std::to_string(tp) + "_moe_sram_";
+            p01_names.push_back(pfx + "w1_m" + std::to_string(m));
+            p01_names.push_back(pfx + "w2_m" + std::to_string(m));
+        }
+    }
+    check(p01_names.size() == 111u, "L0 P0-1: enumerated 111 Wave M5-P0.1 template names");
+
+    // Every Wave M5-P0.1 template must satisfy the ICD-V2-1 descriptor invariants.
+    for (const std::string& name : p01_names) {
+        const auto it = mme.find(name);
+        check(it != mme.end(), "L0 P0-1 " + name + ": template present");
+        if (it == mme.end()) continue;
+        const MmeTemplate& t = it->second;
+        check(!t.descs.empty(), "L0 P0-1 " + name + ": descs non-empty");
+        check(t.signal_count > 0u, "L0 P0-1 " + name + ": signal_count > 0");
+        check(t.engine_mask != 0u, "L0 P0-1 " + name + ": engine_mask != 0");
+        bool align_ok = true;
+        for (const auto& d : t.descs) {
+            if ((d.off_a & 127ull) || (d.off_b & 127ull) ||
+                (d.off_c0 & 127ull) || (d.off_c1 & 127ull)) {
+                align_ok = false;
+            }
+        }
+        check(align_ok, "L0 P0-1 " + name + ": 128B-aligned off_a/off_b/off_c0/off_c1");
+    }
+
+    // Explicit spot-checks across the (T, TP) prefill grid and the big SRAM MoE tiles.
+    for (const char* name : {"m5_t4096_idx_wkw", "m5_t4096_dense_w2", "m5_t2048_moe_gate",
+                             "m5_t512_gdp_db", "m5_tp1_moe_sram_w1_m256",
+                             "m5_tp1_moe_sram_w2_m192", "m5_tp4_t4096_gdp_qkvg_f8",
+                             "m5_tp2_t2048_mqa_qkv", "m5_tp2_t512_dense_w2"}) {
+        check(mme.find(name) != mme.end(), std::string("L0 P0-1 spot-check present: ") + name);
+    }
+
+    // Zero-loss FP8 policy: ONLY gdp_qkvg_f8 / dense_w1_f8 / sh_w1_f8 may carry FP8;
+    // no other Wave M5-P0.1 projection may be named or emitted as an FP8 variant
+    // (gdp_wo / mqa_qkv / mqa_wo / dense_w2 / sh_w2 / moe_down / moe_up / lm_head stay BF16).
+    for (const std::string& name : p01_names) {
+        const bool fp8_allowed = name.find("gdp_qkvg_f8") != std::string::npos ||
+                                 name.find("dense_w1_f8") != std::string::npos ||
+                                 name.find("sh_w1_f8") != std::string::npos;
+        if (!fp8_allowed) {
+            check(name.find("_f8") == std::string::npos &&
+                      name.find("fp8") == std::string::npos,
+                  "L0 P0-1 " + name + ": non-FP8 projection (zero-loss policy)");
+        }
+    }
+
+    // Table rows must be byte-identical to a direct synthesize() of the same shape.
+    struct RowCheck {
+        const char* name;
+        uint32_t M, K, N;
+        DType in, out;
+        bool tb;
+    };
+    const std::array<RowCheck, 6> rows = {{
+        {"m5_t4096_idx_wkw",        4096, 3072, 132,  DType::BF16, DType::BF16, true},
+        {"m5_t512_gdp_db",           512, 3072, 128,  DType::BF16, DType::BF16, true},
+        {"m5_t2048_moe_gate",       2048, 3072, 512,  DType::BF16, DType::F32,  true},
+        {"m5_tp2_t512_dense_w2",     512, 6144, 3072, DType::BF16, DType::BF16, true},
+        {"m5_tp4_t4096_gdp_qkvg_f8", 4096, 3072, 4608, DType::F8,  DType::BF16, true},
+        {"m5_tp1_moe_sram_w1_m256",   256, 768,  4096, DType::BF16, DType::BF16, false},
+    }};
+    for (const auto& r : rows) {
+        const auto it = mme.find(r.name);
+        if (it == mme.end()) {
+            check(false, std::string("L0 P0-1 row check, missing template: ") + r.name);
+            continue;
+        }
+        const GemmParams gp = make_params(r.M, r.K, r.N, r.in, r.out, r.tb, r.name);
+        const MmeTemplate direct = MmeTemplate::synthesize(gp);
+        const bool same = it->second.descs.size() == direct.descs.size() &&
+                          it->second.signal_count == direct.signal_count &&
+                          it->second.engine_mask == direct.engine_mask;
+        check(same, std::string("L0 P0-1 ") + r.name +
+                        ": table row matches direct synthesize() of the same (M, K, N, dtype)");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L0 CPU: Wave M5-P0.2 draft FP8 lm_head templates (12)
+// ---------------------------------------------------------------------------
+// Host-only (zero card access): validates the 12 native FP8->F32 lm_head templates that
+// g2m::m5_detail::synthesize_m5_p02_draft_lmhead_templates() appends (K=3072, trans_b=true).
+void run_l0_m5_p02_templates() {
+    std::unordered_map<std::string, MmeTemplate> p02;
+    g2m::m5_detail::synthesize_m5_p02_draft_lmhead_templates(p02);
+    check(p02.size() == 12u,
+          "L0 P0-2: 12 draft FP8 lm_head templates synthesized (got " +
+              std::to_string(p02.size()) + ")");
+
+    // Idempotent: a second call must neither duplicate nor clobber existing entries.
+    g2m::m5_detail::synthesize_m5_p02_draft_lmhead_templates(p02);
+    check(p02.size() == 12u, "L0 P0-2: re-synthesis is idempotent (still 12)");
+
+    struct P02Row {
+        const char* name;
+        uint32_t M, K, N;
+    };
+    const std::array<P02Row, 12> rows = {{
+        {"m5_t1_lmhead_h_f8",     1, 3072, 131072},
+        {"m5_t2_lmhead_h_f8",     2, 3072, 131072},
+        {"m5_t4_lmhead_h_f8",     4, 3072, 131072},
+        {"m5_t8_lmhead_h_f8",     8, 3072, 131072},
+        {"m5_tp2_t1_lmhead_f8",   1, 3072, 131072},
+        {"m5_tp2_t2_lmhead_f8",   2, 3072, 131072},
+        {"m5_tp2_t4_lmhead_f8",   4, 3072, 131072},
+        {"m5_tp2_t8_lmhead_f8",   8, 3072, 131072},
+        {"m5_tp4_t1_lmhead_f8",   1, 3072,  65536},
+        {"m5_tp4_t2_lmhead_f8",   2, 3072,  65536},
+        {"m5_tp4_t4_lmhead_f8",   4, 3072,  65536},
+        {"m5_tp4_t8_lmhead_f8",   8, 3072,  65536},
+    }};
+
+    for (const auto& r : rows) {
+        const auto it = p02.find(r.name);
+        check(it != p02.end(), std::string("L0 P0-2 ") + r.name + ": template present");
+        if (it == p02.end()) continue;
+        const MmeTemplate& t = it->second;
+        check(!t.descs.empty(), std::string("L0 P0-2 ") + r.name + ": descs non-empty");
+        check(t.signal_count > 0u, std::string("L0 P0-2 ") + r.name + ": signal_count > 0");
+        check(t.engine_mask != 0u, std::string("L0 P0-2 ") + r.name + ": engine_mask != 0");
+        bool align_ok = true;
+        for (const auto& d : t.descs) {
+            if ((d.off_a & 127ull) || (d.off_b & 127ull) ||
+                (d.off_c0 & 127ull) || (d.off_c1 & 127ull)) {
+                align_ok = false;
+            }
+        }
+        check(align_ok, std::string("L0 P0-2 ") + r.name + ": 128B-aligned off_a/off_b/off_c0/off_c1");
+
+        // Table entry must be byte-identical to a direct synthesize() of the same FP8->F32 shape.
+        const GemmParams gp = make_params(r.M, r.K, r.N, DType::F8, DType::F32, true, r.name);
+        const MmeTemplate direct = MmeTemplate::synthesize(gp);
+        const bool same = t.descs.size() == direct.descs.size() &&
+                          t.signal_count == direct.signal_count &&
+                          t.engine_mask == direct.engine_mask;
+        check(same, std::string("L0 P0-2 ") + r.name +
+                        ": table row matches direct synthesize() of the same (M, K, N, F8->F32)");
+    }
+
+    // The combined 555-template text table must contain all 12 P0.2 names without clobbering
+    // any pre-existing entry (555 = 432 baseline + 111 P0.1 + 12 P0.2).
+    std::unordered_map<std::string, MmeTemplate> all;
+    g2m::m5_detail::synthesize_m5_text_mme_templates(all);
+    check(all.size() == 555u,
+          "L0 P0-2: synthesize_m5_text_mme_templates() emits 555 templates (got " +
+              std::to_string(all.size()) + ")");
+    bool all_present = true;
+    for (const auto& r : rows) {
+        if (all.find(r.name) == all.end()) all_present = false;
+    }
+    check(all_present, "L0 P0-2: all 12 P0.2 lmhead_f8 names present in the 555-template table");
+}
+
+int run_l0_cpu() {
+    const std::vector<DType> ins = {DType::BF16, DType::F16, DType::F8, DType::F8_152};
+    const std::vector<std::pair<DType, DType>> dt_pairs = {
+        {DType::BF16, DType::BF16}, {DType::BF16, DType::F32},
+        {DType::F16, DType::F16},   {DType::F16, DType::F32},
+        {DType::F8, DType::BF16},   {DType::F8, DType::F8},
+        {DType::F8_152, DType::BF16}, {DType::F8_152, DType::F32},
+    };
+
+    // 1. Dtype sweep x trans_a/trans_b.
+    for (const auto& [in, out] : dt_pairs) {
+        for (bool ta : {false, true}) {
+            for (bool tb : {false, true}) {
+                GemmParams p = make_params(128, 256, 512, in, out, tb,
+                                           std::string("dt_") + dtype_tag(in) + "_" +
+                                               dtype_tag(out) + "_ta" + (ta ? "1" : "0") +
+                                               "_tb" + (tb ? "1" : "0"));
+                p.trans_a = ta;
+                run_structural_case(p);
+            }
+        }
+    }
+
+    // 2. FP8 bias sweep.
+    for (uint8_t bias : {3, 7, 11, 15}) {
+        GemmParams p = make_params(64, 128, 256, DType::F8, DType::BF16, true,
+                                   "bias_" + std::to_string(bias));
+        p.fp8_bias_a = bias;
+        p.fp8_bias_b = bias;
+        p.fp8_bias_out = bias;
+        run_structural_case(p);
+    }
+
+    // 3. Batch sweep.
+    for (uint32_t b : {1u, 6u, 12u, 24u, 48u, 256u, 384u, 768u}) {
+        GemmParams p = make_params(48, 128, 64, DType::BF16, DType::F32, true,
+                                   "batch_" + std::to_string(b));
+        p.batch = b;
+        run_structural_case(p);
+    }
+
+    // 4. accumulate=true (BF16/F16/F32/F8_152 OK; F8 must throw).
+    for (DType out : {DType::BF16, DType::F16, DType::F32, DType::F8_152}) {
+        GemmParams p = make_params(32, 128, 128, DType::BF16, out, true,
+                                   std::string("accum_") + dtype_tag(out));
+        p.accumulate = true;
+        run_structural_case(p);
+    }
+    {
+        GemmParams p = make_params(32, 128, 128, DType::F8, DType::F8, true, "accum_f8_throws");
+        p.accumulate = true;
+        run_structural_case(p, /*expect_throw=*/true);
+    }
+
+    // 5. Strided ldc > N.
+    {
+        GemmParams p = make_params(128, 128, 1024, DType::BF16, DType::BF16, true, "strided_ldc");
+        p.ldc = 8192;
+        run_structural_case(p);
+    }
+
+    // 6. Explicit geometries.
+    for (MmeGeometry g : {MmeGeometry::G_4w1h, MmeGeometry::G_2w2h,
+                          MmeGeometry::G_1w4h, MmeGeometry::Auto}) {
+        GemmParams p = make_params(512, 128, 128, DType::BF16, DType::BF16, true,
+                                   std::string("geo_") + g2m::mme_geometry_name(g));
+        p.geometry = g;
+        run_structural_case(p);
+    }
+
+    // 7. single_engine0.
+    {
+        GemmParams p = make_params(128, 128, 256, DType::BF16, DType::BF16, true, "single_engine0");
+        p.single_engine0 = true;
+        run_structural_case(p);
+    }
+
+    // 8. Backward compat: with_outer_loop & with_cout_row_stride_mult.
+    {
+        GemmParams p = make_params(128, 128, 512, DType::BF16, DType::BF16, true, "outer_loop_base");
+        p.geometry = MmeGeometry::G_4w1h;
+        p.single_engine0 = true;
+        const MmeTemplate base = MmeTemplate::synthesize(p);
+        check(base.can_outer_loop(), "L0 outer_loop: base template can_outer_loop()");
+        const MmeTemplate ol = base.with_outer_loop(8, 128 * 128, 512 * 128, 128 * 512, true);
+        check(!ol.descs.empty(), "L0 outer_loop: with_outer_loop non-empty");
+        const MmeTemplate rs = base.with_cout_row_stride_mult(2);
+        check(!rs.descs.empty(), "L0 cout_row_stride_mult: non-empty");
+    }
+
+    // 8b. Wave V2.1b batched MQA + strided Vision structural checks.
+    {
+        struct V21bSpec {
+            const char* name;
+            uint32_t B, M, K, N;
+            DType out;
+            bool tb;
+            int64_t sa, sb, sc;
+        };
+        const std::array<V21bSpec, 10> v21b_specs = {{
+            {"m5_tp4_d8_mqa_qk_2048",  8,   4,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_tp4_d8_mqa_pv_2048",  8,   4, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_d8_mqa_qk_2048",      8,  16,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_d8_mqa_pv_2048",      8,  16, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_tp4_d4_mqa_qk_2048",  4,   4,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_tp4_d4_mqa_pv_2048",  4,   4, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_vis_qk_b8_128_128",   8, 128,  128,  128, DType::F32,  true,   524288, 524288,   16384},
+            {"m5_vis_pv_b8_128_128",   8, 128,  128,  128, DType::BF16, false,   16384, 524288,  524288},
+            {"m5_vis_qk_b8_256_4096",  8, 256,  128, 4096, DType::F32,  true,   524288, 524288, 1048576},
+            {"m5_vis_pv_b8_256_4096",  8, 256, 4096,  128, DType::BF16, false, 1048576, 524288,  524288},
+        }};
+        for (const auto& s : v21b_specs) {
+            GemmParams p = make_params(s.M, s.K, s.N, DType::BF16, s.out, s.tb, s.name);
+            p.batch = s.B;
+            p.stride_a = s.sa;
+            p.stride_b = s.sb;
+            p.stride_c = s.sc;
+            run_structural_case(p);
+        }
+    }
+
+    const int synthetic_checks = g_checks;
+
+    // 9. All 448 manifest specs from the 7 tools/m5_mme_manifest*.json files.
+    const std::array<const char*, 7> manifest_files = {
+        "tools/m5_mme_manifest.json",
+        "tools/m5_mme_manifest_tp.json",
+        "tools/m5_mme_manifest_p2.json",
+        "tools/m5_mme_manifest_p4_vis.json",
+        "tools/m5_mme_manifest_p5.json",
+        "tools/m5_mme_manifest_p5_wy.json",
+        "tools/m5_mme_manifest_p5_dense_fp8.json",
+    };
+
+    int manifest_total = 0;
+    int manifest_ok = 0;
+    for (const char* rel : manifest_files) {
+        const std::string path = std::string(G2M_SOURCE_DIR) + "/" + rel;
+        std::ifstream ifs(path);
+        if (!ifs) {
+            check(false, std::string("L0 manifest: cannot open ") + path);
+            continue;
+        }
+        nlohmann::json j;
+        ifs >> j;
+        for (const auto& e : j) {
+            ++manifest_total;
+            GemmParams p;
+            p.name = e.value("name", std::string("<noname>"));
+            p.M = e.value("M", 0u);
+            p.K = e.value("K", 0u);
+            p.N = e.value("N", 0u);
+            p.batch = e.value("B", 1u);
+            p.dtype_in = dtype_from_tag(e.value("a", std::string("BF16")));
+            p.dtype_out = dtype_from_tag(e.value("out", std::string("BF16")));
+            p.trans_a = e.value("ta", false);
+            p.trans_b = e.value("tb", false);
+            p.fp8_bias_a = static_cast<uint8_t>(e.value("bias_a", p.dtype_in == DType::F8_152 ? 15 : 7));
+            p.fp8_bias_b = static_cast<uint8_t>(e.value("bias_b", p.dtype_in == DType::F8_152 ? 15 : 7));
+            try {
+                const MmeTemplate t = MmeTemplate::synthesize(p);
+                bool ok = !t.descs.empty() && t.signal_count > 0u;
+                for (const auto& d : t.descs) {
+                    if ((d.off_a & 127ull) || (d.off_b & 127ull) ||
+                        (d.off_c0 & 127ull) || (d.off_c1 & 127ull)) ok = false;
+                    if (d.words.size() != 182) ok = false;
+                }
+                if (!ok) {
+                    std::fprintf(stderr, "[FAIL] L0 manifest spec %s invalid\n", p.name.c_str());
+                    ++g_failures;
+                } else {
+                    ++manifest_ok;
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[FAIL] L0 manifest spec %s threw: %s\n",
+                             p.name.c_str(), ex.what());
+                ++g_failures;
+            }
+        }
+    }
+    check(manifest_ok == 448,
+          "L0 manifest: 448/448 specs verified (got " + std::to_string(manifest_ok) + ")");
+
+    if (g_failures == 0) {
+        std::printf("[test_mme_synth] L0 CPU PASS: %d synthetic unit checks + %d/%d manifest specs verified\n",
+                    synthetic_checks, manifest_ok, manifest_total);
+        return 0;
+    }
+    std::fprintf(stderr, "[test_mme_synth] L0 CPU FAIL: failures=%d checks=%d manifest=%d/%d\n",
+                 g_failures, g_checks, manifest_ok, manifest_total);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// L1 silicon helpers
+// ---------------------------------------------------------------------------
+
+// Deterministic pseudo-random generator (no global state).
+uint32_t xorshift32(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+uint16_t float_to_fp16(float x) {
+    if (x == 0.0f || std::isnan(x)) return 0u;
+    const uint16_t sign = (x < 0.0f) ? 0x8000u : 0x0000u;
+    const float a = std::fabs(x);
+    int exp2 = 0;
+    const float m = std::frexp(a, &exp2);  // a = m * 2^exp2, m in [0.5, 1.0)
+    const int E = (exp2 - 1) + 15;
+    if (E <= 0) {
+        const long mant = std::lrint(std::ldexp(a, 24));  // 14 + 10
+        if (mant <= 0) return sign;
+        if (mant >= 1024) return static_cast<uint16_t>(sign | (1u << 10));
+        return static_cast<uint16_t>(sign | static_cast<uint16_t>(mant));
+    }
+    if (E >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    int mant = static_cast<int>(std::lrint((m * 2.0f - 1.0f) * 1024.0f));
+    int E_out = E;
+    if (mant >= 1024) {
+        mant = 0;
+        ++E_out;
+        if (E_out >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint16_t>(E_out) << 10) |
+                                 static_cast<uint16_t>(mant));
+}
+
+float fp16_to_float(uint16_t h) {
+    const int sign = (h >> 15) & 1;
+    const int exp = (h >> 10) & 0x1F;
+    const int frac = h & 0x3FF;
+    const float f = (exp == 0) ? (static_cast<float>(frac) * std::ldexp(1.0f, -24))
+                               : (static_cast<float>(frac + 1024) * std::ldexp(1.0f, exp - 25));
+    return sign ? -f : f;
+}
+
+uint8_t float_to_fp8_143(float x, int bias = 7) {
+    if (x == 0.0f || std::isnan(x)) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float a = std::fabs(x);
+    int exp2 = 0;
+    const float m = std::frexp(a, &exp2);
+    const int E = (exp2 - 1) + bias;
+    if (E <= 0) {
+        const long mant = std::lrint(std::ldexp(a, bias - 1 + 3));
+        if (mant <= 0) return sign;
+        if (mant >= 8) return static_cast<uint8_t>(sign | (1u << 3));
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(mant));
+    }
+    if (E >= 15) {
+        if (E > 15) return static_cast<uint8_t>(sign | 0x7Eu);
+        const int mant = static_cast<int>(std::lrint((m * 2.0f - 1.0f) * 8.0f));
+        return static_cast<uint8_t>(sign | (15u << 3) | static_cast<uint8_t>(std::min(mant, 6)));
+    }
+    int mant = static_cast<int>(std::lrint((m * 2.0f - 1.0f) * 8.0f));
+    int E_out = E;
+    if (mant >= 8) {
+        mant = 0;
+        ++E_out;
+        if (E_out >= 15) return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint8_t>(E_out) << 3) |
+                                static_cast<uint8_t>(mant));
+}
+
+float fp8_143_to_float(uint8_t b, int bias = 7) {
+    const int sign = (b >> 7) & 1;
+    const int E = (b >> 3) & 0xF;
+    const int mant = b & 0x7;
+    const float f = (E == 0) ? (static_cast<float>(mant) / 8.0f) * std::ldexp(1.0f, 1 - bias)
+                             : (1.0f + static_cast<float>(mant) / 8.0f) * std::ldexp(1.0f, E - bias);
+    return sign ? -f : f;
+}
+
+uint8_t float_to_fp8_152(float x, int bias = 15) {
+    if (x == 0.0f || std::isnan(x)) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float a = std::fabs(x);
+    int exp2 = 0;
+    const float m = std::frexp(a, &exp2);
+    const int E = (exp2 - 1) + bias;
+    if (E <= 0) {
+        const long mant = std::lrint(std::ldexp(a, bias - 1 + 2));
+        if (mant <= 0) return sign;
+        if (mant >= 4) return static_cast<uint8_t>(sign | (1u << 2));
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(mant));
+    }
+    if (E >= 31) {
+        return static_cast<uint8_t>(sign | 0x7Bu);
+    }
+    int mant = static_cast<int>(std::lrint((m * 2.0f - 1.0f) * 4.0f));
+    int E_out = E;
+    if (mant >= 4) {
+        mant = 0;
+        ++E_out;
+        if (E_out >= 31) return static_cast<uint8_t>(sign | 0x7Bu);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint8_t>(E_out) << 2) |
+                                static_cast<uint8_t>(mant));
+}
+
+float fp8_152_to_float(uint8_t b, int bias = 15) {
+    const int sign = (b >> 7) & 1;
+    const int E = (b >> 2) & 0x1F;
+    const int mant = b & 0x3;
+    const float f = (E == 0) ? (static_cast<float>(mant) / 4.0f) * std::ldexp(1.0f, 1 - bias)
+                             : (1.0f + static_cast<float>(mant) / 4.0f) * std::ldexp(1.0f, E - bias);
+    return sign ? -f : f;
+}
+
+// Quantize a uniform [-0.5, 0.5] deterministic stream to representable values.
+std::vector<float> gen_host_values(size_t n, DType dt, uint32_t seed) {
+    std::vector<float> v(n);
+    uint32_t s = seed ? seed : 0x1234567u;
+    for (size_t i = 0; i < n; ++i) {
+        const float r = (static_cast<float>(xorshift32(s) & 0xFFFFu) / 65535.0f) - 0.5f;
+        if (dt == DType::BF16) {
+            uint32_t bits;
+            std::memcpy(&bits, &r, 4);
+            bits &= 0xFFFF0000u;
+            std::memcpy(&v[i], &bits, 4);
+        } else if (dt == DType::F16) {
+            v[i] = fp16_to_float(float_to_fp16(r));
+        } else if (dt == DType::F8) {
+            v[i] = fp8_143_to_float(float_to_fp8_143(r, 7), 7);
+        } else if (dt == DType::F8_152) {
+            v[i] = fp8_152_to_float(float_to_fp8_152(r, 15), 15);
+        } else {
+            v[i] = r;
+        }
+    }
+    return v;
+}
+
+// Pack float values into the device byte layout for the given dtype.
+std::vector<uint8_t> pack_values(const std::vector<float>& v, DType dt) {
+    std::vector<uint8_t> out;
+    if (dt == DType::F32) {
+        out.resize(v.size() * 4);
+        std::memcpy(out.data(), v.data(), out.size());
+    } else if (dt == DType::BF16) {
+        out.resize(v.size() * 2);
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint32_t b;
+            std::memcpy(&b, &v[i], 4);
+            uint16_t h = static_cast<uint16_t>(b >> 16);
+            std::memcpy(out.data() + i * 2, &h, 2);
+        }
+    } else if (dt == DType::F16) {
+        out.resize(v.size() * 2);
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint16_t h = float_to_fp16(v[i]);
+            std::memcpy(out.data() + i * 2, &h, 2);
+        }
+    } else if (dt == DType::F8) {
+        out.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            out[i] = float_to_fp8_143(v[i], 7);
+        }
+    } else {
+        out.resize(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            out[i] = float_to_fp8_152(v[i], 15);
+        }
+    }
+    return out;
+}
+
+std::vector<float> unpack_values(const uint8_t* p, size_t n, DType dt) {
+    std::vector<float> out(n);
+    if (dt == DType::F32) {
+        std::memcpy(out.data(), p, n * 4);
+    } else if (dt == DType::BF16) {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h;
+            std::memcpy(&h, p + i * 2, 2);
+            const uint32_t b = static_cast<uint32_t>(h) << 16;
+            std::memcpy(&out[i], &b, 4);
+        }
+    } else if (dt == DType::F16) {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h;
+            std::memcpy(&h, p + i * 2, 2);
+            out[i] = fp16_to_float(h);
+        }
+    } else if (dt == DType::F8) {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = fp8_143_to_float(p[i], 7);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = fp8_152_to_float(p[i], 15);
+        }
+    }
+    return out;
+}
+
+// CPU FP32 reference GEMM supporting trans_a, trans_b, batch, ldc, accumulate.
+std::vector<float> ref_gemm(const std::vector<float>& A, const std::vector<float>& B,
+                            const std::vector<float>& C_in, uint32_t M, uint32_t K, uint32_t N,
+                            bool trans_a, bool trans_b, uint32_t batch, uint32_t ldc,
+                            bool accumulate) {
+    const uint32_t eff_ldc = ldc ? ldc : N;
+    std::vector<float> C(batch * static_cast<size_t>(M) * eff_ldc, 0.0f);
+    if (accumulate) {
+        for (uint32_t b = 0; b < batch; ++b) {
+            std::memcpy(C.data() + b * static_cast<size_t>(M) * eff_ldc, C_in.data() + b * static_cast<size_t>(M) * eff_ldc,
+                        sizeof(float) * static_cast<size_t>(M) * eff_ldc);
+        }
+    }
+    const size_t a_batch = static_cast<size_t>(M) * K;
+    const size_t b_batch = static_cast<size_t>(K) * N;
+    for (uint32_t b = 0; b < batch; ++b) {
+        const float* Ab = A.data() + b * a_batch;
+        const float* Bb = B.data() + b * b_batch;
+        float* Cb = C.data() + b * static_cast<size_t>(M) * eff_ldc;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float av = trans_a ? Ab[k * M + m] : Ab[m * K + k];
+                    const float bv = trans_b ? Bb[n * K + k] : Bb[k * N + n];
+                    acc += av * bv;
+                }
+                Cb[static_cast<size_t>(m) * eff_ldc + n] += acc;
+            }
+        }
+    }
+    return C;
+}
+
+double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    if (na <= 0.0 || nb <= 0.0) return 0.0;
+    return dot / std::sqrt(na * nb);
+}
+
+int run_l1_silicon(int module_id, const std::string& compare_dir, bool bench_tb) {
+    if (!g2m::DirectRuntime::ensure_scal_config()) {
+        std::fprintf(stderr, "[test_mme_synth] cannot locate scal-g2m.json\n");
+        return 1;
+    }
+    g2m::Device dev(module_id);
+    g2m::Stream stream(dev);
+    g2m::run_direct_anchor(dev, stream);
+    g2m::DirectRuntime rt(dev);
+
+    // Run one synthesized GEMM on silicon through a DirectPlan and return the
+    // cosine similarity vs the CPU FP32 reference.
+    auto run_case = [&](const GemmParams& p, double min_cos, bool sentinel_ldc = false) {
+        const std::string tag = p.name.empty() ? "<unnamed>" : p.name;
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        const uint32_t eff_ldc = p.ldc ? p.ldc : p.N;
+        const uint32_t batch = p.batch ? p.batch : 1u;
+        const size_t a_elems = static_cast<size_t>(batch) * p.M * p.K;
+        const size_t b_elems = static_cast<size_t>(batch) * p.K * p.N;
+        const size_t c_elems = static_cast<size_t>(batch) * p.M * eff_ldc;
+        const size_t c_bytes = c_elems * static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+
+        std::vector<float> a_ref = gen_host_values(a_elems, p.dtype_in, 0x1001u + p.M + p.K);
+        std::vector<float> b_ref = gen_host_values(b_elems, p.dtype_in, 0x2002u + p.K + p.N);
+        std::vector<float> c_init(c_elems, 0.0f);
+        if (sentinel_ldc) {
+            std::fill(c_init.begin(), c_init.end(), 99.0f);
+        } else if (p.accumulate) {
+            c_init = gen_host_values(c_elems, p.dtype_out, 0x3333u + p.M + p.N);
+        }
+        std::vector<float> ref = ref_gemm(a_ref, b_ref, c_init, p.M, p.K, p.N,
+                                          p.trans_a, p.trans_b, batch, eff_ldc, p.accumulate);
+
+        std::vector<uint8_t> a_bytes = pack_values(a_ref, p.dtype_in);
+        std::vector<uint8_t> b_bytes = pack_values(b_ref, p.dtype_in);
+        std::vector<uint8_t> c_bytes_in = pack_values(c_init, p.dtype_out);
+
+        g2m::DeviceBuffer dev_a(dev, std::max<size_t>(a_bytes.size(), 128));
+        g2m::DeviceBuffer dev_b(dev, std::max<size_t>(b_bytes.size(), 128));
+        g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes, 128));
+        g2m::HostBuffer host_a(dev, std::max<size_t>(a_bytes.size(), 128));
+        g2m::HostBuffer host_b(dev, std::max<size_t>(b_bytes.size(), 128));
+        g2m::HostBuffer host_cin(dev, std::max<size_t>(c_bytes_in.size(), 128));
+        g2m::HostBuffer host_cout(dev, std::max<size_t>(c_bytes, 128));
+
+        std::memcpy(host_a.data(), a_bytes.data(), a_bytes.size());
+        std::memcpy(host_b.data(), b_bytes.data(), b_bytes.size());
+        std::memcpy(host_cin.data(), c_bytes_in.data(), c_bytes_in.size());
+
+        stream.upload(host_a, 0, dev_a, 0, a_bytes.size());
+        stream.upload(host_b, 0, dev_b, 0, b_bytes.size());
+        stream.upload(host_cin, 0, dev_c, 0, c_bytes_in.size());
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        plan.add_mme(tmpl, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+        (void)plan.run();
+        stream.download(dev_c, 0, host_cout, 0, c_bytes);
+        stream.synchronize();
+
+        std::vector<float> got = unpack_values(static_cast<const uint8_t*>(host_cout.data()),
+                                               c_elems, p.dtype_out);
+        if (sentinel_ldc) {
+            size_t clobbered = 0;
+            std::vector<float> ref_active, got_active;
+            ref_active.reserve(static_cast<size_t>(batch) * p.M * p.N);
+            got_active.reserve(static_cast<size_t>(batch) * p.M * p.N);
+            for (uint32_t b = 0; b < batch; ++b) {
+                for (uint32_t m = 0; m < p.M; ++m) {
+                    const size_t row_off = (static_cast<size_t>(b) * p.M + m) * eff_ldc;
+                    for (uint32_t n = 0; n < p.N; ++n) {
+                        ref_active.push_back(ref[row_off + n]);
+                        got_active.push_back(got[row_off + n]);
+                    }
+                    for (uint32_t n = p.N; n < eff_ldc; ++n) {
+                        if (std::fabs(got[row_off + n] - 99.0f) != 0.0f) {
+                            ++clobbered;
+                        }
+                    }
+                }
+            }
+            check(clobbered == 0u, "L1 " + tag + ": sentinel padding intact (clobbered=" +
+                                       std::to_string(clobbered) + ")");
+            const double cs = cosine_sim(ref_active, got_active);
+            check(cs >= min_cos, "L1 " + tag + ": active cosine " + std::to_string(cs) +
+                                     " >= " + std::to_string(min_cos));
+        } else {
+            const double cs = cosine_sim(ref, got);
+            check(cs >= min_cos, "L1 " + tag + ": cosine " + std::to_string(cs) +
+                                     " >= " + std::to_string(min_cos));
+        }
+        std::fflush(stdout);
+        std::fflush(stderr);
+    };
+
+    // Dense BF16: M=1,4,8,32,128,512 K=3072 N in {128,132,512,768,1536,3072,4608} (tb=true).
+    for (uint32_t M : {1u, 4u, 8u, 32u, 128u, 512u}) {
+        for (uint32_t N : {128u, 132u, 512u, 768u, 1536u, 3072u, 4608u}) {
+            GemmParams p = make_params(M, 3072, N, DType::BF16, DType::BF16, true,
+                                       "dense_bf16_M" + std::to_string(M) + "_N" + std::to_string(N));
+            run_case(p, 0.9995);
+        }
+    }
+    {
+        GemmParams p = make_params(128, 768, 3072, DType::BF16, DType::BF16, false, "dense_bf16_tb0");
+        run_case(p, 0.9995);
+    }
+
+    // Dense FP8_143(bias=7)->BF16.
+    for (uint32_t M : {1u, 4u, 128u}) {
+        for (uint32_t N : {4096u, 4608u, 18432u}) {
+            GemmParams p = make_params(M, 3072, N, DType::F8, DType::BF16, true,
+                                       "dense_fp8_M" + std::to_string(M) + "_N" + std::to_string(N));
+            run_case(p, 0.995);
+        }
+    }
+
+    // MQA QK/PV + Indexer.
+    run_case(make_params(4, 256, 256, DType::BF16, DType::F32, true, "m5_d1_mqa_qk_256"), 0.9995);
+    run_case(make_params(4, 256, 256, DType::BF16, DType::BF16, false, "m5_d1_mqa_pv_256"), 0.9995);
+    run_case(make_params(128, 256, 256, DType::BF16, DType::F32, true, "m5_t32_mqa_qk_256"), 0.9995);
+    run_case(make_params(128, 256, 256, DType::BF16, DType::BF16, false, "m5_t32_mqa_pv_256"), 0.9995);
+    run_case(make_params(4, 128, 4096, DType::BF16, DType::F32, true, "indexer_m4_k128_n4096"), 0.9995);
+
+    // GDP WY 3D batched.
+    auto wy = [&](const char* name, uint32_t B, uint32_t M, uint32_t K, uint32_t N,
+                  DType out, bool tb, bool ta) {
+        GemmParams p = make_params(M, K, N, DType::BF16, out, tb, name);
+        p.batch = B;
+        p.trans_a = ta;
+        run_case(p, 0.9995);
+    };
+    wy("m5_wy_b48_gkk", 48, 48, 128, 48, DType::F32, true, false);
+    wy("m5_wy_b48_w", 48, 48, 48, 128, DType::BF16, false, false);
+    wy("m5_wy_b48_u0", 48, 48, 48, 64, DType::F32, false, false);
+    wy("m5_wy_b48_yi", 48, 16, 48, 64, DType::F32, true, false);
+    wy("m5_wy_b48_mm48", 48, 48, 48, 48, DType::BF16, false, false);
+    wy("m5_wy_b48_yi_nt", 48, 16, 48, 64, DType::F32, false, false);
+    wy("m5_wy_b384_w", 384, 48, 48, 128, DType::BF16, false, false);
+    wy("m5_wy_b768_gkk", 768, 48, 128, 48, DType::F32, true, false);
+    wy("m5_wy_b6_ds_ta", 6, 64, 48, 128, DType::F32, false, true);
+    wy("m5_wy_b12_ds_ta", 12, 64, 48, 128, DType::F32, false, true);
+    wy("m5_wy_b24_ds_ta", 24, 64, 48, 128, DType::F32, false, true);
+    // Packed 4x/2x BGEMM branch certification (B=768, odd-tail B=6, ta=true, tb=true).
+    wy("m5_wy_b768_mm48", 768, 48, 48, 48, DType::BF16, false, false);
+    wy("m5_wy_b6_p", 6, 48, 128, 64, DType::F32, true, false);
+    wy("bgemm4x_ta_b6", 6, 48, 48, 48, DType::F32, false, true);
+    wy("bgemm2x_tb_b6", 6, 96, 48, 96, DType::F32, true, false);
+
+    // Vision.
+    run_case(make_params(128, 640, 2048, DType::BF16, DType::BF16, true, "m5_vis_patch_128"), 0.9995);
+    run_case(make_params(256, 128, 512, DType::BF16, DType::F32, true, "m5_vis_qk_256_512"), 0.9995);
+    run_case(make_params(256, 512, 128, DType::BF16, DType::BF16, false, "m5_vis_pv_256_512"), 0.9995);
+
+    // Strided ldc=8192 with sentinel fill.
+    {
+        for (uint32_t M : {4u, 128u}) {
+            GemmParams p = make_params(M, 128, 1024, DType::BF16, DType::F32, true,
+                                       "strided_M" + std::to_string(M));
+            p.ldc = 8192;
+            run_case(p, 0.9995, /*sentinel_ldc=*/true);
+        }
+    }
+
+    // AXI RMW accumulate=true (BF16 and F32 output).
+    {
+        GemmParams p = make_params(32, 128, 128, DType::BF16, DType::BF16, true, "accum_bf16");
+        p.accumulate = true;
+        run_case(p, 0.9995);
+        GemmParams q = make_params(32, 128, 128, DType::BF16, DType::F32, true, "accum_f32");
+        q.accumulate = true;
+        run_case(q, 0.9995);
+    }
+
+    // Explicit geometries (!trans_a).
+    for (MmeGeometry g : {MmeGeometry::G_4w1h, MmeGeometry::G_2w2h, MmeGeometry::G_1w4h}) {
+        GemmParams p = make_params(512, 128, 128, DType::BF16, DType::BF16, true,
+                                   std::string("explicit_geo_") + g2m::mme_geometry_name(g));
+        p.geometry = g;
+        run_case(p, 0.9995);
+    }
+
+    // Explicit geometries (trans_a=true, verifying non-interleaved MASTER/SLAVE COUT halves).
+    {
+        GemmParams p = make_params(128, 48, 256, DType::BF16, DType::F32, false, "explicit_geo_ta_4w1h");
+        p.trans_a = true;
+        p.geometry = MmeGeometry::G_4w1h;
+        run_case(p, 0.9995);
+    }
+    {
+        GemmParams p = make_params(200, 48, 256, DType::BF16, DType::F32, false, "explicit_geo_ta_2w2h");
+        p.trans_a = true;
+        p.geometry = MmeGeometry::G_2w2h;
+        run_case(p, 0.9995);
+    }
+    {
+        GemmParams p = make_params(300, 48, 128, DType::BF16, DType::F32, false, "explicit_geo_ta_1w4h");
+        p.trans_a = true;
+        p.geometry = MmeGeometry::G_1w4h;
+        run_case(p, 0.9995);
+    }
+
+    // single_engine0 + add_mme_pair (synthesizes batch=1 template and runs 2 instances in parallel).
+    {
+        GemmParams p = make_params(128, 128, 256, DType::BF16, DType::BF16, true, "single_engine0_pair");
+        p.batch = 1;
+        p.single_engine0 = true;
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        check(tmpl.engine_mask == 1u, "L1 single_engine0: engine_mask == 1");
+
+        const size_t a_elems = 2ull * 128 * 128;
+        const size_t b_elems = 2ull * 128 * 256;
+        const size_t c_elems = 2ull * 128 * 256;
+        std::vector<float> a_ref = gen_host_values(a_elems, DType::BF16, 0x3003u);
+        std::vector<float> b_ref = gen_host_values(b_elems, DType::BF16, 0x4004u);
+        std::vector<float> c_init(c_elems, 0.0f);
+        std::vector<float> ref = ref_gemm(a_ref, b_ref, c_init, 128, 128, 256, false, true, 2, 256, false);
+
+        std::vector<uint8_t> ab = pack_values(a_ref, DType::BF16);
+        std::vector<uint8_t> bb = pack_values(b_ref, DType::BF16);
+        g2m::DeviceBuffer dev_a(dev, ab.size());
+        g2m::DeviceBuffer dev_b(dev, bb.size());
+        g2m::DeviceBuffer dev_c(dev, c_elems * 2);
+        g2m::HostBuffer ha(dev, ab.size()), hb(dev, bb.size()), hc(dev, c_elems * 2);
+        std::memcpy(ha.data(), ab.data(), ab.size());
+        std::memcpy(hb.data(), bb.data(), bb.size());
+        stream.upload(ha, 0, dev_a, 0, ab.size());
+        stream.upload(hb, 0, dev_b, 0, bb.size());
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        const uint64_t a0 = dev_a.address();
+        const uint64_t b0 = dev_b.address();
+        const uint64_t c0 = dev_c.address();
+        const uint64_t a_off = 128ull * 128 * 2;
+        const uint64_t b_off = 128ull * 256 * 2;
+        const uint64_t c_off = 128ull * 256 * 2;
+        plan.add_mme_pair(tmpl, a0, b0, c0, a0 + a_off, b0 + b_off, c0 + c_off);
+        (void)plan.run();
+        stream.download(dev_c, 0, hc, 0, c_elems * 2);
+        stream.synchronize();
+        std::vector<float> got = unpack_values(static_cast<const uint8_t*>(hc.data()), c_elems, DType::BF16);
+        double cs = cosine_sim(ref, got);
+        check(cs >= 0.9995, "L1 single_engine0 add_mme_pair: cosine " + std::to_string(cs));
+    }
+
+    // patch_addr hot-patch: synthesize a trans_b template, run with buf1 then patch to buf2.
+    {
+        GemmParams p = make_params(128, 128, 512, DType::BF16, DType::BF16, true, "patch_addr_hot");
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        const size_t a_elems = 128ull * 128;
+        const size_t b_elems = 128ull * 512;
+        const size_t c_elems = 128ull * 512;
+        std::vector<float> a_ref = gen_host_values(a_elems, DType::BF16, 0x5005u);
+        std::vector<float> b1_ref = gen_host_values(b_elems, DType::BF16, 0x6006u);
+        std::vector<float> b2_ref = gen_host_values(b_elems, DType::BF16, 0x7007u);
+        std::vector<float> c_init(c_elems, 0.0f);
+        std::vector<float> ref1 = ref_gemm(a_ref, b1_ref, c_init, 128, 128, 512, false, true, 1, 512, false);
+        std::vector<float> ref2 = ref_gemm(a_ref, b2_ref, c_init, 128, 128, 512, false, true, 1, 512, false);
+
+        std::vector<uint8_t> ab = pack_values(a_ref, DType::BF16);
+        std::vector<uint8_t> b1b = pack_values(b1_ref, DType::BF16);
+        std::vector<uint8_t> b2b = pack_values(b2_ref, DType::BF16);
+        g2m::DeviceBuffer dev_a(dev, ab.size());
+        g2m::DeviceBuffer dev_b1(dev, b1b.size());
+        g2m::DeviceBuffer dev_b2(dev, b2b.size());
+        g2m::DeviceBuffer dev_c(dev, c_elems * 2);
+        g2m::HostBuffer ha(dev, ab.size()), hb1(dev, b1b.size()), hb2(dev, b2b.size()), hc(dev, c_elems * 2);
+        std::memcpy(ha.data(), ab.data(), ab.size());
+        std::memcpy(hb1.data(), b1b.data(), b1b.size());
+        std::memcpy(hb2.data(), b2b.data(), b2b.size());
+        stream.upload(ha, 0, dev_a, 0, ab.size());
+        stream.upload(hb1, 0, dev_b1, 0, b1b.size());
+        stream.upload(hb2, 0, dev_b2, 0, b2b.size());
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        plan.add_mme(tmpl, dev_a.address(), dev_b1.address(), dev_c.address(), dev_c.address(),
+                     -1, 0u, -1, {-1, 1, -1, -1});
+        (void)plan.run();
+        stream.download(dev_c, 0, hc, 0, c_elems * 2);
+        stream.synchronize();
+        std::vector<float> got1 = unpack_values(static_cast<const uint8_t*>(hc.data()), c_elems, DType::BF16);
+        check(cosine_sim(ref1, got1) >= 0.9995, "L1 patch_addr: run1 cosine");
+
+        // Hot-patch the B base address to dev_b2 and re-run.
+        plan.patch_addr(1, dev_b2.address());
+        (void)plan.run();
+        stream.download(dev_c, 0, hc, 0, c_elems * 2);
+        stream.synchronize();
+        std::vector<float> got2 = unpack_values(static_cast<const uint8_t*>(hc.data()), c_elems, DType::BF16);
+        check(cosine_sim(ref2, got2) >= 0.9995, "L1 patch_addr: run2 cosine after hot-patch");
+    }
+
+    // Wave V2.1b batched MQA + strided Vision numerical validation (distinct per-slice seeds,
+    // exact FP64 accumulator CPU reference, per-batch cosine >= 0.9999).
+    {
+        auto run_batched_strided_case = [&](const GemmParams& p, double min_cos) {
+            const std::string tag = p.name.empty() ? "<unnamed>" : p.name;
+            const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+            const MmeGeometry geo = MmeTemplate::select_geometry(p);
+            const uint32_t batch = p.batch ? p.batch : 1u;
+            const uint32_t eff_ldc = p.ldc ? p.ldc : p.N;
+            const size_t a_mat = static_cast<size_t>(p.M) * p.K;
+            const size_t b_mat = static_cast<size_t>(p.K) * p.N;
+            const size_t c_mat = static_cast<size_t>(p.M) * eff_ldc;
+            const size_t sa = (p.stride_a < 0) ? a_mat : static_cast<size_t>(p.stride_a);
+            const size_t sb = (p.stride_b < 0) ? b_mat : static_cast<size_t>(p.stride_b);
+            const size_t sc = (p.stride_c < 0) ? c_mat : static_cast<size_t>(p.stride_c);
+            const size_t a_total = (batch > 1u ? static_cast<size_t>(batch - 1u) * sa : 0u) + a_mat;
+            const size_t b_total = (batch > 1u ? static_cast<size_t>(batch - 1u) * sb : 0u) + b_mat;
+            const size_t c_total = (batch > 1u ? static_cast<size_t>(batch - 1u) * sc : 0u) + c_mat;
+            const size_t in_b = static_cast<size_t>(g2m::dtype_bytes(p.dtype_in));
+            const size_t out_b = static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+            const size_t a_bytes_sz = a_total * in_b;
+            const size_t b_bytes_sz = b_total * in_b;
+            const size_t c_bytes_sz = c_total * out_b;
+
+            std::vector<float> a_ref(a_total, 0.0f);
+            std::vector<float> b_ref(b_total, 0.0f);
+            std::vector<float> c_ref(c_total, 0.0f);
+            for (uint32_t bi = 0; bi < batch; ++bi) {
+                const uint32_t seed_a = 0x11001u + bi * 7919u + p.M * 17u + p.K;
+                const uint32_t seed_b = 0x22003u + bi * 6551u + p.K * 13u + p.N;
+                std::vector<float> a_s = gen_host_values(a_mat, p.dtype_in, seed_a);
+                std::vector<float> b_s = gen_host_values(b_mat, p.dtype_in, seed_b);
+                std::copy(a_s.begin(), a_s.end(), a_ref.begin() + static_cast<std::ptrdiff_t>(bi * sa));
+                std::copy(b_s.begin(), b_s.end(), b_ref.begin() + static_cast<std::ptrdiff_t>(bi * sb));
+                const float* ab = a_ref.data() + bi * sa;
+                const float* bb = b_ref.data() + bi * sb;
+                float* cb = c_ref.data() + bi * sc;
+                for (uint32_t m = 0; m < p.M; ++m) {
+                    for (uint32_t n = 0; n < p.N; ++n) {
+                        double acc = 0.0;
+                        if (!p.trans_a && p.trans_b) {
+                            const float* ar = ab + static_cast<size_t>(m) * p.K;
+                            const float* br = bb + static_cast<size_t>(n) * p.K;
+                            for (uint32_t k = 0; k < p.K; ++k) {
+                                acc += static_cast<double>(ar[k]) * static_cast<double>(br[k]);
+                            }
+                        } else if (!p.trans_a && !p.trans_b) {
+                            const float* ar = ab + static_cast<size_t>(m) * p.K;
+                            for (uint32_t k = 0; k < p.K; ++k) {
+                                acc += static_cast<double>(ar[k]) * static_cast<double>(bb[static_cast<size_t>(k) * p.N + n]);
+                            }
+                        } else {
+                            for (uint32_t k = 0; k < p.K; ++k) {
+                                const float av = p.trans_a ? ab[static_cast<size_t>(k) * p.M + m] : ab[static_cast<size_t>(m) * p.K + k];
+                                const float bv = p.trans_b ? bb[static_cast<size_t>(n) * p.K + k] : bb[static_cast<size_t>(k) * p.N + n];
+                                acc += static_cast<double>(av) * static_cast<double>(bv);
+                            }
+                        }
+                        cb[static_cast<size_t>(m) * eff_ldc + n] = static_cast<float>(acc);
+                    }
+                }
+            }
+
+            std::vector<uint8_t> a_pack = pack_values(a_ref, p.dtype_in);
+            std::vector<uint8_t> b_pack = pack_values(b_ref, p.dtype_in);
+            g2m::DeviceBuffer dev_a(dev, std::max<size_t>(a_bytes_sz, 128));
+            g2m::DeviceBuffer dev_b(dev, std::max<size_t>(b_bytes_sz, 128));
+            g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes_sz, 128));
+            g2m::HostBuffer host_a(dev, std::max<size_t>(a_bytes_sz, 128));
+            g2m::HostBuffer host_b(dev, std::max<size_t>(b_bytes_sz, 128));
+            g2m::HostBuffer host_cout(dev, std::max<size_t>(c_bytes_sz, 128));
+            std::memcpy(host_a.data(), a_pack.data(), a_pack.size());
+            std::memcpy(host_b.data(), b_pack.data(), b_pack.size());
+            stream.zero(dev_c, 0, c_bytes_sz);
+            stream.upload(host_a, 0, dev_a, 0, a_pack.size());
+            stream.upload(host_b, 0, dev_b, 0, b_pack.size());
+            stream.synchronize();
+
+            g2m::DirectPlan plan(rt);
+            plan.add_mme(tmpl, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+            (void)plan.run();
+            stream.download(dev_c, 0, host_cout, 0, c_bytes_sz);
+            stream.synchronize();
+
+            std::vector<float> got = unpack_values(static_cast<const uint8_t*>(host_cout.data()),
+                                                   c_total, p.dtype_out);
+            double min_slice_cos = 1.0;
+            double max_abs_err = 0.0;
+            int worst_slice = -1;
+            for (uint32_t bi = 0; bi < batch; ++bi) {
+                std::vector<float> r_sl(c_ref.begin() + static_cast<std::ptrdiff_t>(bi * sc),
+                                        c_ref.begin() + static_cast<std::ptrdiff_t>(bi * sc + c_mat));
+                std::vector<float> g_sl(got.begin() + static_cast<std::ptrdiff_t>(bi * sc),
+                                        got.begin() + static_cast<std::ptrdiff_t>(bi * sc + c_mat));
+                const double cs = cosine_sim(r_sl, g_sl);
+                if (cs < min_slice_cos) {
+                    min_slice_cos = cs;
+                    worst_slice = static_cast<int>(bi);
+                }
+                for (size_t i = 0; i < c_mat; ++i) {
+                    const double e = std::fabs(static_cast<double>(r_sl[i]) - static_cast<double>(g_sl[i]));
+                    if (e > max_abs_err) max_abs_err = e;
+                }
+            }
+            const bool ok = (min_slice_cos >= min_cos);
+            std::printf("[V2.1b L1] %-24s geo=%-4s acts=%zu min_cos=%.6f (slice=%d) max_abs=%.6f %s\n",
+                        tag.c_str(), g2m::mme_geometry_name(geo), tmpl.descs.size() / 2u,
+                        min_slice_cos, worst_slice, max_abs_err, ok ? "PASS" : "FAIL");
+            check(ok, "L1 V2.1b " + tag + ": min_slice_cos " + std::to_string(min_slice_cos) +
+                          " (slice " + std::to_string(worst_slice) + ") >= " + std::to_string(min_cos));
+            std::fflush(stdout);
+            std::fflush(stderr);
+        };
+
+        struct V21bSilCase {
+            const char* name;
+            uint32_t B, M, K, N;
+            DType out;
+            bool tb;
+            int64_t sa, sb, sc;
+        };
+        const std::array<V21bSilCase, 10> v21b_cases = {{
+            {"m5_tp4_d8_mqa_qk_2048",  8,   4,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_tp4_d8_mqa_pv_2048",  8,   4, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_d8_mqa_qk_2048",      8,  16,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_d8_mqa_pv_2048",      8,  16, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_tp4_d4_mqa_qk_2048",  4,   4,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"m5_tp4_d4_mqa_pv_2048",  4,   4, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"m5_vis_qk_b8_128_128",   8, 128,  128,  128, DType::F32,  true,   524288, 524288,   16384},
+            {"m5_vis_pv_b8_128_128",   8, 128,  128,  128, DType::BF16, false,   16384, 524288,  524288},
+            {"m5_vis_qk_b8_256_4096",  8, 256,  128, 4096, DType::F32,  true,   524288, 524288, 1048576},
+            {"m5_vis_pv_b8_256_4096",  8, 256, 4096,  128, DType::BF16, false, 1048576, 524288,  524288},
+        }};
+        for (const auto& sc : v21b_cases) {
+            GemmParams p = make_params(sc.M, sc.K, sc.N, DType::BF16, sc.out, sc.tb, sc.name);
+            p.batch = sc.B;
+            p.stride_a = sc.sa;
+            p.stride_b = sc.sb;
+            p.stride_c = sc.sc;
+            run_batched_strided_case(p, 0.9999);
+        }
+    }
+
+    // --bench-tb: Part A (trans_b=true vs false) + Part B (batched vs 8x serial SOB-chained).
+    if (bench_tb) {
+        std::printf("\n[bench-tb] Timer: wall (steady_clock) via DirectPlan::run(), 5 warmup + 50 timed median\n");
+        auto time_plan_median = [&](g2m::DirectPlan& plan) -> double {
+            for (int w = 0; w < 5; ++w) (void)plan.run();
+            std::vector<double> samples;
+            samples.reserve(50);
+            for (int i = 0; i < 50; ++i) samples.push_back(plan.run());
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        struct TbCfg {
+            const char* name;
+            uint32_t M, K, N;
+            DType in, out;
+        };
+        const std::array<TbCfg, 16> tb_shapes = {{
+            {"tp4_gdp_qkvg_f8_m1",     1, 3072,   4608, DType::F8,   DType::BF16},
+            {"tp4_gdp_qkvg_f8_m4",     4, 3072,   4608, DType::F8,   DType::BF16},
+            {"tp4_gdp_qkvg_f8_m128", 128, 3072,   4608, DType::F8,   DType::BF16},
+            {"tp4_gdp_qkvg_bf16_m1",   1, 3072,   4608, DType::BF16, DType::BF16},
+            {"tp4_gdp_qkvg_bf16_m128",128,3072,   4608, DType::BF16, DType::BF16},
+            {"tp4_dense_w1_f8_m1",     1, 3072,   3072, DType::F8,   DType::BF16},
+            {"tp4_dense_w1_f8_m4",     4, 3072,   3072, DType::F8,   DType::BF16},
+            {"tp4_dense_w1_f8_m128", 128, 3072,   3072, DType::F8,   DType::BF16},
+            {"tp4_dense_w2_bf16_m1",   1, 3072,   3072, DType::BF16, DType::BF16},
+            {"tp4_dense_w2_bf16_m128",128,3072,   3072, DType::BF16, DType::BF16},
+            {"tp4_mqa_qkv_bf16_m1",    1, 3072,   1536, DType::BF16, DType::BF16},
+            {"tp4_mqa_qkv_bf16_m128",128, 3072,   1536, DType::BF16, DType::BF16},
+            {"tp4_sh_w1_f8_m1",        1, 3072,   1024, DType::F8,   DType::BF16},
+            {"tp4_sh_w1_f8_m128",    128, 3072,   1024, DType::F8,   DType::BF16},
+            {"tp4_lmhead_65536_m1",    1, 3072,  65536, DType::BF16, DType::F32},
+            {"tp4_lmhead_65536_m4",    4, 3072,  65536, DType::BF16, DType::F32},
+        }};
+        const std::array<TbCfg, 2> tb_shapes_extra = {{
+            {"tp1_lmhead_131072_m1",   1, 3072, 131072, DType::BF16, DType::F32},
+            {"tp1_lmhead_131072_m8",   8, 3072, 131072, DType::BF16, DType::F32},
+        }};
+
+        auto run_tb_row = [&](const TbCfg& sc) {
+            const size_t in_b = static_cast<size_t>(g2m::dtype_bytes(sc.in));
+            const size_t out_b = static_cast<size_t>(g2m::dtype_bytes(sc.out));
+            const size_t a_bytes = std::max<size_t>(static_cast<size_t>(sc.M) * sc.K * in_b, 128);
+            const size_t b_bytes = std::max<size_t>(static_cast<size_t>(sc.K) * sc.N * in_b, 128);
+            const size_t c_bytes = std::max<size_t>(static_cast<size_t>(sc.M) * sc.N * out_b, 128);
+            g2m::DeviceBuffer dev_a(dev, a_bytes);
+            g2m::DeviceBuffer dev_b(dev, b_bytes);
+            g2m::DeviceBuffer dev_c(dev, c_bytes);
+            stream.zero(dev_a, 0, a_bytes);
+            stream.zero(dev_b, 0, b_bytes);
+            stream.zero(dev_c, 0, c_bytes);
+            stream.synchronize();
+
+            GemmParams pt = make_params(sc.M, sc.K, sc.N, sc.in, sc.out, true, std::string(sc.name) + "_tb1");
+            GemmParams pf = make_params(sc.M, sc.K, sc.N, sc.in, sc.out, false, std::string(sc.name) + "_tb0");
+            const MmeGeometry geo_t = MmeTemplate::select_geometry(pt);
+            const MmeGeometry geo_f = MmeTemplate::select_geometry(pf);
+            const MmeTemplate tmpl_t = MmeTemplate::synthesize(pt);
+            const MmeTemplate tmpl_f = MmeTemplate::synthesize(pf);
+
+            g2m::DirectPlan plan_t(rt);
+            plan_t.add_mme(tmpl_t, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+            const double us_t = time_plan_median(plan_t);
+
+            g2m::DirectPlan plan_f(rt);
+            plan_f.add_mme(tmpl_f, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+            const double us_f = time_plan_median(plan_f);
+
+            const double delta_pct = (us_t > 0.0) ? ((us_f - us_t) / us_t) * 100.0 : 0.0;
+            std::printf("| %s | %.2f | %.2f | %+.2f%% | %s | %s |\n",
+                        sc.name, us_t, us_f, delta_pct,
+                        g2m::mme_geometry_name(geo_t), g2m::mme_geometry_name(geo_f));
+            std::fflush(stdout);
+        };
+
+        std::printf("| shape | tb=true us | tb=false us | delta%% | geo_t | geo_f |\n");
+        std::printf("| --- | ---: | ---: | ---: | :---: | :---: |\n");
+        for (const auto& sc : tb_shapes) run_tb_row(sc);
+        for (const auto& sc : tb_shapes_extra) run_tb_row(sc);
+
+        // Part B: batched (B=8) vs 8x serial SOB-chained (B=1) in one DirectPlan.
+        struct BatchCfg {
+            const char* name;
+            uint32_t M, K, N;
+            DType out;
+            bool tb;
+            int64_t sa, sb, sc;
+        };
+        const std::array<BatchCfg, 6> batch_shapes = {{
+            {"tp4_mqa_qk_2048",   4,  256, 2048, DType::F32,  true,       -1,     -1,      -1},
+            {"tp4_mqa_pv_2048",   4, 2048,  256, DType::BF16, false,      -1,     -1,      -1},
+            {"vis_qk_256_4096", 256,  128, 4096, DType::F32,  true,   524288, 524288, 1048576},
+            {"vis_pv_256_4096", 256, 4096,  128, DType::BF16, false, 1048576, 524288,  524288},
+            {"vis_qk_128_128",  128,  128,  128, DType::F32,  true,   524288, 524288,   16384},
+            {"vis_pv_128_128",  128,  128,  128, DType::BF16, false,   16384, 524288,  524288},
+        }};
+        std::printf("\n| shape | batched us | 8x_serial us | speedup | delta%% |\n");
+        std::printf("| --- | ---: | ---: | ---: | ---: |\n");
+        for (const auto& sc : batch_shapes) {
+            constexpr uint32_t B = 8u;
+            const size_t a_mat = static_cast<size_t>(sc.M) * sc.K;
+            const size_t b_mat = static_cast<size_t>(sc.K) * sc.N;
+            const size_t c_mat = static_cast<size_t>(sc.M) * sc.N;
+            const size_t sa = (sc.sa < 0) ? a_mat : static_cast<size_t>(sc.sa);
+            const size_t sb = (sc.sb < 0) ? b_mat : static_cast<size_t>(sc.sb);
+            const size_t sc_s = (sc.sc < 0) ? c_mat : static_cast<size_t>(sc.sc);
+            const size_t in_b = 2u;
+            const size_t out_b = static_cast<size_t>(g2m::dtype_bytes(sc.out));
+            const size_t a_bytes = std::max<size_t>(((B - 1u) * sa + a_mat) * in_b, 128);
+            const size_t b_bytes = std::max<size_t>(((B - 1u) * sb + b_mat) * in_b, 128);
+            const size_t c_bytes = std::max<size_t>(((B - 1u) * sc_s + c_mat) * out_b, 128);
+            g2m::DeviceBuffer dev_a(dev, a_bytes);
+            g2m::DeviceBuffer dev_b(dev, b_bytes);
+            g2m::DeviceBuffer dev_c(dev, c_bytes);
+            stream.zero(dev_a, 0, a_bytes);
+            stream.zero(dev_b, 0, b_bytes);
+            stream.zero(dev_c, 0, c_bytes);
+            stream.synchronize();
+
+            GemmParams pb = make_params(sc.M, sc.K, sc.N, DType::BF16, sc.out, sc.tb, std::string(sc.name) + "_b8");
+            pb.batch = B;
+            pb.stride_a = sc.sa;
+            pb.stride_b = sc.sb;
+            pb.stride_c = sc.sc;
+            const MmeTemplate tmpl_b8 = MmeTemplate::synthesize(pb);
+
+            GemmParams p1 = make_params(sc.M, sc.K, sc.N, DType::BF16, sc.out, sc.tb, std::string(sc.name) + "_b1");
+            p1.batch = 1u;
+            const MmeTemplate tmpl_b1 = MmeTemplate::synthesize(p1);
+
+            g2m::DirectPlan plan_b8(rt);
+            plan_b8.add_mme(tmpl_b8, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+            const double us_b8 = time_plan_median(plan_b8);
+
+            g2m::DirectPlan plan_ser(rt);
+            int prev_sob = -1;
+            uint32_t prev_cred = 0u;
+            for (uint32_t u = 0; u < B; ++u) {
+                const bool last = (u + 1u == B);
+                const int sig_sob = last ? -1 : static_cast<int>(u);
+                plan_ser.add_mme(tmpl_b1,
+                                 dev_a.address() + static_cast<uint64_t>(u) * sa * in_b,
+                                 dev_b.address() + static_cast<uint64_t>(u) * sb * in_b,
+                                 dev_c.address() + static_cast<uint64_t>(u) * sc_s * out_b,
+                                 0ull,
+                                 prev_sob, prev_cred, sig_sob);
+                prev_sob = sig_sob;
+                prev_cred = tmpl_b1.signal_count;
+            }
+            const double us_ser = time_plan_median(plan_ser);
+            const double speedup = (us_b8 > 0.0) ? (us_ser / us_b8) : 0.0;
+            const double delta_pct = (us_ser > 0.0) ? ((us_b8 - us_ser) / us_ser) * 100.0 : 0.0;
+            std::printf("| %s | %.2f | %.2f | %.2fx | %+.2f%% |\n",
+                        sc.name, us_b8, us_ser, speedup, delta_pct);
+            std::fflush(stdout);
+        }
+    }
+
+    // --compare-dir: dump-loaded vs synthesized 12-shape perf table.
+    if (!compare_dir.empty()) {
+        struct ShapeCfg {
+            const char* name;
+            uint32_t M, K, N;
+            DType in, out;
+            bool tb;
+            uint32_t batch;
+            bool ta;
+        };
+        const std::array<ShapeCfg, 14> shapes = {{
+            {"m5_tp4_t1_gdp_qkvg",      1,   3072, 4608, DType::BF16, DType::BF16, true,  1, false},
+            {"m5_tp4_t128_gdp_qkvg",    128, 3072, 4608, DType::BF16, DType::BF16, true,  1, false},
+            {"m5_tp4_t1_gdp_qkvg_f8",   1,   3072, 4608, DType::F8,   DType::BF16, true,  1, false},
+            {"m5_tp4_t128_gdp_qkvg_f8", 128, 3072, 4608, DType::F8,   DType::BF16, true,  1, false},
+            {"m5_tp4_t1_mqa_qkv",       1,   3072, 1536, DType::BF16, DType::BF16, true,  1, false},
+            {"m5_tp4_t128_dense_w1",    128, 3072, 3072, DType::BF16, DType::BF16, true,  1, false},
+            {"m5_tp4_t32_mqa_qk_512",   128, 256,  512,  DType::BF16, DType::F32,  true,  1, false},
+            {"m5_tp4_t32_mqa_pv_512",   128, 512,  256,  DType::BF16, DType::BF16, false, 1, false},
+            {"m5_tp4_moe_sram_w1_m64",  64,  768,  1024, DType::BF16, DType::BF16, false, 1, false},
+            {"m5_tp4_moe_sram_w2_m64",  64,  1024, 768,  DType::BF16, DType::BF16, false, 1, false},
+            {"m5_wy_b48_w",             48,  48,   128,  DType::BF16, DType::BF16, false, 48, false},
+            {"m5_wy_b24_ds_ta",         64,  48,   128,  DType::BF16, DType::F32,  false, 24, true},
+            {"m5_wy_b768_mm48",         48,  48,   48,   DType::BF16, DType::BF16, false, 768, false},
+            {"m5_wy_b768_gkk",          48,  128,  48,   DType::BF16, DType::F32,  true,  768, false},
+        }};
+
+        std::printf("SHAPE | GEO | SYNAPSE_US | SYNTH_US | DELTA_PCT | COS_SIM | STATUS\n");
+        for (const auto& sc : shapes) {
+            GemmParams p = make_params(sc.M, sc.K, sc.N, sc.in, sc.out, sc.tb, sc.name);
+            p.batch = sc.batch;
+            p.trans_a = sc.ta;
+            const MmeGeometry geo = MmeTemplate::select_geometry(p);
+            const MmeTemplate synth = MmeTemplate::synthesize(p);
+
+            const std::string dump_path = compare_dir + "/" + sc.name + "/mme_debug";
+            MmeTemplate dumped;
+            bool has_dump = false;
+            try {
+                dumped = MmeTemplate::load_dir(dump_path);
+                has_dump = !dumped.descs.empty();
+            } catch (const std::exception&) {
+                has_dump = false;
+            }
+
+            const uint32_t eff_ldc = p.ldc ? p.ldc : p.N;
+            const size_t a_elems = static_cast<size_t>(p.batch) * p.M * p.K;
+            const size_t b_elems = static_cast<size_t>(p.batch) * p.K * p.N;
+            const size_t c_elems = static_cast<size_t>(p.batch) * p.M * eff_ldc;
+            std::vector<float> a_ref = gen_host_values(a_elems, p.dtype_in, 0x8008u);
+            std::vector<float> b_ref = gen_host_values(b_elems, p.dtype_in, 0x9009u);
+            std::vector<float> c_init(c_elems, 0.0f);
+            std::vector<float> ref = ref_gemm(a_ref, b_ref, c_init, p.M, p.K, p.N,
+                                              p.trans_a, p.trans_b, p.batch, eff_ldc, false);
+
+            const size_t c_bytes = c_elems * static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+            std::vector<uint8_t> ab = pack_values(a_ref, p.dtype_in);
+            std::vector<uint8_t> bb = pack_values(b_ref, p.dtype_in);
+            g2m::DeviceBuffer dev_a(dev, std::max<size_t>(ab.size(), 128));
+            g2m::DeviceBuffer dev_b(dev, std::max<size_t>(bb.size(), 128));
+            g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes, 128));
+            g2m::HostBuffer ha(dev, std::max<size_t>(ab.size(), 128));
+            g2m::HostBuffer hb(dev, std::max<size_t>(bb.size(), 128));
+            g2m::HostBuffer hc(dev, std::max<size_t>(c_bytes, 128));
+            std::memcpy(ha.data(), ab.data(), ab.size());
+            std::memcpy(hb.data(), bb.data(), bb.size());
+            stream.upload(ha, 0, dev_a, 0, ab.size());
+            stream.upload(hb, 0, dev_b, 0, bb.size());
+            stream.synchronize();
+
+            auto time_template = [&](const MmeTemplate& tmpl) -> double {
+                g2m::DirectPlan plan(rt);
+                plan.add_mme(tmpl, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+                for (int w = 0; w < 5; ++w) (void)plan.run();
+                std::vector<double> samples;
+                samples.reserve(50);
+                for (int i = 0; i < 50; ++i) samples.push_back(plan.run());
+                std::sort(samples.begin(), samples.end());
+                return samples[samples.size() / 2];
+            };
+
+            const double synth_us = time_template(synth);
+            stream.download(dev_c, 0, hc, 0, c_bytes);
+            stream.synchronize();
+            std::vector<float> got = unpack_values(static_cast<const uint8_t*>(hc.data()), c_elems, p.dtype_out);
+            const double cs = cosine_sim(ref, got);
+
+            double synapse_us = 0.0;
+            bool ok = true;
+            if (has_dump) {
+                synapse_us = time_template(dumped);
+            } else {
+                ok = false;
+            }
+            const double delta_pct = (synapse_us > 0.0) ? ((synth_us - synapse_us) / synapse_us) * 100.0 : 0.0;
+            const double min_cos = (p.dtype_in == DType::F8) ? 0.995 : 0.9995;
+            if (cs < min_cos) ok = false;
+
+            std::printf("%s | %s | %.2f | %.2f | %+.2f | %.6f | %s\n",
+                        sc.name, g2m::mme_geometry_name(geo), synapse_us, synth_us,
+                        delta_pct, cs, ok ? "PASS" : "FAIL");
+            std::fflush(stdout);
+            if (!ok) ++g_failures;
+        }
+    }
+
+    std::printf("test_mme_synth L1 summary: checks=%d failures=%d\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+
+int run_p01_silicon(int module_id) {
+    if (!g2m::DirectRuntime::ensure_scal_config()) {
+        std::fprintf(stderr, "[test_mme_synth] cannot locate scal-g2m.json\n");
+        return 1;
+    }
+    g2m::Device dev(module_id);
+    g2m::Stream stream(dev);
+    g2m::run_direct_anchor(dev, stream);
+    g2m::DirectRuntime rt(dev);
+
+    struct P01Case {
+        const char* name;
+        uint32_t M, K, N;
+        DType in, out;
+        bool tb;
+        double min_cos;
+    };
+    const std::array<P01Case, 34> cases = {{
+        // 1. FP8 M=512 & M=2048 (G_2w2h / G_1w4h)
+        {"m5_tp4_t512_gdp_qkvg_f8",   512, 3072, 4608, DType::F8,   DType::BF16, true,  0.995},
+        {"m5_tp4_t512_dense_w1_f8",   512, 3072, 3072, DType::F8,   DType::BF16, true,  0.995},
+        {"m5_tp4_t512_sh_w1_f8",      512, 3072, 1024, DType::F8,   DType::BF16, true,  0.995},
+        {"m5_tp4_t2048_gdp_qkvg_f8", 2048, 3072, 4608, DType::F8,   DType::BF16, true,  0.995},
+        {"m5_tp4_t2048_dense_w1_f8", 2048, 3072, 3072, DType::F8,   DType::BF16, true,  0.995},
+        {"m5_tp4_t2048_sh_w1_f8",    2048, 3072, 1024, DType::F8,   DType::BF16, true,  0.995},
+        // 2. BF16 M=512 & M=2048 (esp. G_1w4h hx2=1 + K-chunk roll_accum)
+        {"m5_t512_gdp_db",            512, 3072,  128, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t512_idx_wkw",           512, 3072,  132, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t512_moe_gate",          512, 3072,  512, DType::BF16, DType::F32,  true,  0.9995},
+        {"m5_t512_moe_down",          512, 3072,  768, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t512_moe_up",            512,  768, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t512_gdp_wo",        512,  384, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t512_mqa_qkv",       512, 3072, 1536, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t512_mqa_wo",        512, 1024, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t512_dense_w2",      512, 3072, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t512_sh_w2",         512, 1024, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t2048_gdp_db",          2048, 3072,  128, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t2048_idx_wkw",         2048, 3072,  132, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t2048_moe_gate",        2048, 3072,  512, DType::BF16, DType::F32,  true,  0.9995},
+        {"m5_t2048_moe_down",        2048, 3072,  768, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_t2048_moe_up",          2048,  768, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t2048_gdp_wo",      2048,  384, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t2048_mqa_qkv",     2048, 3072, 1536, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t2048_mqa_wo",      2048, 1024, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t2048_dense_w2",    2048, 3072, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        {"m5_tp4_t2048_sh_w2",       2048, 1024, 3072, DType::BF16, DType::BF16, true,  0.9995},
+        // 3. Rolling-SRAM MoE big tiles (tb=0)
+        {"m5_tp4_moe_sram_w1_m96",     96,  768, 1024, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w1_m128",   128,  768, 1024, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w1_m192",   192,  768, 1024, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w1_m256",   256,  768, 1024, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w2_m96",     96, 1024,  768, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w2_m128",   128, 1024,  768, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w2_m192",   192, 1024,  768, DType::BF16, DType::BF16, false, 0.9995},
+        {"m5_tp4_moe_sram_w2_m256",   256, 1024,  768, DType::BF16, DType::BF16, false, 0.9995},
+    }};
+    const std::array<uint32_t, 21> strat_rows = {
+        0u, 1u, 63u, 127u, 128u, 129u, 255u, 256u, 383u, 511u, 512u,
+        639u, 767u, 768u, 1023u, 1024u, 1279u, 1535u, 1536u, 1791u, 2047u
+    };
+
+    std::printf("name | geo | acts | min_row_cos | global_cos | worst_row | max_abs | STATUS\n");
+    for (const auto& sc : cases) {
+        GemmParams p = make_params(sc.M, sc.K, sc.N, sc.in, sc.out, sc.tb, sc.name);
+        const MmeGeometry geo = MmeTemplate::select_geometry(p);
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        const size_t a_elems = static_cast<size_t>(p.M) * p.K;
+        const size_t b_elems = static_cast<size_t>(p.K) * p.N;
+        const size_t c_elems = static_cast<size_t>(p.M) * p.N;
+        const size_t c_bytes = c_elems * static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+
+        std::vector<float> a_ref = gen_host_values(a_elems, p.dtype_in, 0x4101u + p.M * 7u + p.K);
+        std::vector<float> b_ref = gen_host_values(b_elems, p.dtype_in, 0x5203u + p.K * 5u + p.N);
+        std::vector<uint8_t> a_pack = pack_values(a_ref, p.dtype_in);
+        std::vector<uint8_t> b_pack = pack_values(b_ref, p.dtype_in);
+
+        g2m::DeviceBuffer dev_a(dev, std::max<size_t>(a_pack.size(), 128));
+        g2m::DeviceBuffer dev_b(dev, std::max<size_t>(b_pack.size(), 128));
+        g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes, 128));
+        g2m::HostBuffer host_a(dev, std::max<size_t>(a_pack.size(), 128));
+        g2m::HostBuffer host_b(dev, std::max<size_t>(b_pack.size(), 128));
+        g2m::HostBuffer host_c(dev, std::max<size_t>(c_bytes, 128));
+        std::memcpy(host_a.data(), a_pack.data(), a_pack.size());
+        std::memcpy(host_b.data(), b_pack.data(), b_pack.size());
+        stream.zero(dev_c, 0, c_bytes);
+        stream.upload(host_a, 0, dev_a, 0, a_pack.size());
+        stream.upload(host_b, 0, dev_b, 0, b_pack.size());
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        plan.add_mme(tmpl, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+        (void)plan.run();
+        stream.download(dev_c, 0, host_c, 0, c_bytes);
+        stream.synchronize();
+
+        const auto* c_raw = static_cast<const uint8_t*>(host_c.data());
+        const size_t out_b = static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+        std::vector<float> got_row(p.N);
+        double min_row_cos = 1.0;
+        uint32_t worst_row = 0u;
+        double g_dot = 0.0, g_nr = 0.0, g_ng = 0.0, max_abs = 0.0;
+        bool all_finite = true;
+        for (uint32_t m : strat_rows) {
+            if (m >= p.M) continue;
+            got_row = unpack_values(c_raw + static_cast<size_t>(m) * p.N * out_b, p.N, p.dtype_out);
+            const float* ar = a_ref.data() + static_cast<size_t>(m) * p.K;
+            double r_dot = 0.0, r_nr = 0.0, r_ng = 0.0;
+            for (uint32_t n = 0; n < p.N; ++n) {
+                double acc = 0.0;
+                if (p.trans_b) {
+                    const float* br = b_ref.data() + static_cast<size_t>(n) * p.K;
+                    for (uint32_t k = 0; k < p.K; ++k) {
+                        acc += static_cast<double>(ar[k]) * static_cast<double>(br[k]);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < p.K; ++k) {
+                        acc += static_cast<double>(ar[k]) *
+                               static_cast<double>(b_ref[static_cast<size_t>(k) * p.N + n]);
+                    }
+                }
+                const double g = static_cast<double>(got_row[n]);
+                if (!std::isfinite(g)) {
+                    all_finite = false;
+                    continue;
+                }
+                r_dot += acc * g;
+                r_nr += acc * acc;
+                r_ng += g * g;
+                g_dot += acc * g;
+                g_nr += acc * acc;
+                g_ng += g * g;
+                max_abs = std::max(max_abs, std::fabs(acc - g));
+            }
+            const double r_cos = (r_nr > 0.0 && r_ng > 0.0) ? (r_dot / (std::sqrt(r_nr) * std::sqrt(r_ng))) : 0.0;
+            if (r_cos < min_row_cos) {
+                min_row_cos = r_cos;
+                worst_row = m;
+            }
+        }
+        const double global_cos = (g_nr > 0.0 && g_ng > 0.0) ? (g_dot / (std::sqrt(g_nr) * std::sqrt(g_ng))) : 0.0;
+        const bool ok = all_finite && (min_row_cos >= sc.min_cos);
+        std::printf("%s | %s | %zu | %.6f | %.6f | %u | %.6f | %s\n",
+                    sc.name, g2m::mme_geometry_name(geo), tmpl.descs.size() / 2u,
+                    min_row_cos, global_cos, worst_row, max_abs, ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        check(ok, std::string("P0.1 L1 ") + sc.name + ": min_row_cos=" + std::to_string(min_row_cos));
+    }
+    std::printf("test_mme_synth P0.1 silicon summary: checks=%d failures=%d\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// Wave M5-P0.2: draft FP8 lm_head (DType::F8 -> DType::F32) silicon parity
+// ---------------------------------------------------------------------------
+
+// 16-bit uniform -> FP8_143(bias=7) byte code: `lut[u]` is bit-identical to
+// float_to_fp8_143((u / 65535.0f) - 0.5f, 7), i.e. the exact quantization performed by the
+// shared gen_host_values()/pack_values() host helpers, only looked up instead of recomputed
+// (a single B matrix is K*N = 402,653,184 elements for N=131072).
+std::array<uint8_t, 65536> make_fp8_143_stream_lut() {
+    std::array<uint8_t, 65536> lut{};
+    for (uint32_t u = 0; u < 65536u; ++u) {
+        const float r = (static_cast<float>(u) / 65535.0f) - 0.5f;
+        lut[u] = float_to_fp8_143(r, 7);
+    }
+    return lut;
+}
+
+// 256-entry dequantization LUT built from the shared fp8_143_to_float(bias=7) helper.
+std::array<float, 256> make_fp8_143_dequant_lut() {
+    std::array<float, 256> lut{};
+    for (uint32_t b = 0; b < 256u; ++b) {
+        lut[b] = fp8_143_to_float(static_cast<uint8_t>(b), 7);
+    }
+    return lut;
+}
+
+int run_p02_silicon(int module_id) {
+    if (!g2m::DirectRuntime::ensure_scal_config()) {
+        std::fprintf(stderr, "[test_mme_synth] cannot locate scal-g2m.json\n");
+        return 1;
+    }
+    g2m::Device dev(module_id);
+    g2m::Stream stream(dev);
+    g2m::run_direct_anchor(dev, stream);
+    g2m::DirectRuntime rt(dev);
+
+    // All 12 Wave M5-P0.2 draft FP8 lm_head templates (K=3072, F8 -> F32, trans_b=true).
+    struct P02Case {
+        const char* name;
+        uint32_t M, K, N;
+    };
+    const std::array<P02Case, 12> cases = {{
+        {"m5_t1_lmhead_h_f8",     1, 3072, 131072},
+        {"m5_t2_lmhead_h_f8",     2, 3072, 131072},
+        {"m5_t4_lmhead_h_f8",     4, 3072, 131072},
+        {"m5_t8_lmhead_h_f8",     8, 3072, 131072},
+        {"m5_tp2_t1_lmhead_f8",   1, 3072, 131072},
+        {"m5_tp2_t2_lmhead_f8",   2, 3072, 131072},
+        {"m5_tp2_t4_lmhead_f8",   4, 3072, 131072},
+        {"m5_tp2_t8_lmhead_f8",   8, 3072, 131072},
+        {"m5_tp4_t1_lmhead_f8",   1, 3072,  65536},
+        {"m5_tp4_t2_lmhead_f8",   2, 3072,  65536},
+        {"m5_tp4_t4_lmhead_f8",   4, 3072,  65536},
+        {"m5_tp4_t8_lmhead_f8",   8, 3072,  65536},
+    }};
+
+    // The Wave M5-P0.2 header table must emit exactly these 12 templates.
+    std::unordered_map<std::string, MmeTemplate> p02_tbl;
+    g2m::m5_detail::synthesize_m5_p02_draft_lmhead_templates(p02_tbl);
+    check(p02_tbl.size() == 12u,
+          "P0.2 L1: synthesize_m5_p02_draft_lmhead_templates() emitted 12 templates (got " +
+              std::to_string(p02_tbl.size()) + ")");
+
+    const std::array<uint8_t, 65536> fp8_lut = make_fp8_143_stream_lut();
+    const std::array<float, 256> fp8_deq = make_fp8_143_dequant_lut();
+
+    std::printf("name | geo | acts | min_row_cos | global_cos | worst_row | max_abs | STATUS\n");
+    for (const auto& sc : cases) {
+        GemmParams p = make_params(sc.M, sc.K, sc.N, DType::F8, DType::F32, /*tb=*/true, sc.name);
+        const MmeGeometry geo = MmeTemplate::select_geometry(p);
+        const MmeTemplate tmpl = MmeTemplate::synthesize(p);
+        const auto tbl_it = p02_tbl.find(sc.name);
+        check(tbl_it != p02_tbl.end(), std::string("P0.2 L1 ") + sc.name + ": present in P0.2 table");
+        if (tbl_it != p02_tbl.end()) {
+            check(tbl_it->second.descs.size() == tmpl.descs.size() &&
+                      tbl_it->second.signal_count == tmpl.signal_count &&
+                      tbl_it->second.engine_mask == tmpl.engine_mask,
+                  std::string("P0.2 L1 ") + sc.name + ": table matches direct synthesize()");
+        }
+
+        const size_t a_elems = static_cast<size_t>(p.M) * p.K;
+        const size_t b_elems = static_cast<size_t>(p.K) * p.N;
+        const size_t c_elems = static_cast<size_t>(p.M) * p.N;
+        const size_t c_bytes = c_elems * static_cast<size_t>(g2m::dtype_bytes(p.dtype_out));
+
+        // A stays tiny (M*K <= 24576 elements): reuse the shared host helpers verbatim.
+        std::vector<float> a_ref = gen_host_values(a_elems, DType::F8, 0x6101u + sc.M * 11u + sc.N);
+        std::vector<uint8_t> a_pack = pack_values(a_ref, DType::F8);
+
+        g2m::DeviceBuffer dev_a(dev, std::max<size_t>(a_pack.size(), 128));
+        g2m::DeviceBuffer dev_b(dev, std::max<size_t>(b_elems, 128));
+        g2m::DeviceBuffer dev_c(dev, std::max<size_t>(c_bytes, 128));
+        g2m::HostBuffer host_a(dev, std::max<size_t>(a_pack.size(), 128));
+        g2m::HostBuffer host_c(dev, std::max<size_t>(c_bytes, 128));
+        std::memcpy(host_a.data(), a_pack.data(), a_pack.size());
+
+        // N is 131072/65536, so only a stratified column sample is referenced on the CPU:
+        // first / middle / last column of every 512-wide N tile (covers every 128/256/512
+        // aligned MME N tile) while the full [M, N] output is still checked for finiteness.
+        std::vector<uint32_t> strat_cols;
+        strat_cols.reserve(static_cast<size_t>(sc.N / 512u) * 3u);
+        for (uint32_t base = 0; base + 511u < sc.N; base += 512u) {
+            strat_cols.push_back(base);
+            strat_cols.push_back(base + 255u);
+            strat_cols.push_back(base + 511u);
+        }
+        std::vector<int32_t> col_slot(static_cast<size_t>(sc.N), -1);
+        for (size_t j = 0; j < strat_cols.size(); ++j) col_slot[strat_cols[j]] = int32_t(j);
+        std::vector<uint8_t> sampled_b(strat_cols.size() * static_cast<size_t>(p.K), 0u);
+
+        // B [N, K] (trans_b=true) is 402,653,184 FP8 bytes for N=131072: stream it to the device
+        // in bounded 4096-column blocks through a single pinned staging buffer (12.6 MB) instead
+        // of materializing a full K*N host float or packed copy, capturing the sampled reference
+        // columns on the fly.
+        {
+            constexpr uint32_t kColBlock = 4096u;
+            const uint32_t blk_cols = std::min<uint32_t>(kColBlock, sc.N);
+            g2m::HostBuffer host_blk(dev, static_cast<uint64_t>(blk_cols) * p.K);
+            uint32_t s = 0x7202u + sc.K * 3u + sc.N;
+            for (uint32_t c0 = 0; c0 < sc.N; c0 += blk_cols) {
+                const uint32_t nc = std::min<uint32_t>(blk_cols, sc.N - c0);
+                auto* dst = static_cast<uint8_t*>(host_blk.data());
+                for (uint32_t c = 0; c < nc; ++c) {
+                    uint8_t* col_ptr = dst + static_cast<size_t>(c) * p.K;
+                    for (uint32_t k = 0; k < p.K; ++k) {
+                        col_ptr[k] = fp8_lut[xorshift32(s) & 0xFFFFu];
+                    }
+                    const int32_t slot = col_slot[static_cast<size_t>(c0 + c)];
+                    if (slot >= 0) {
+                        std::memcpy(sampled_b.data() + static_cast<size_t>(slot) * p.K,
+                                    col_ptr, p.K);
+                    }
+                }
+                stream.upload(host_blk, 0, dev_b, static_cast<uint64_t>(c0) * p.K,
+                              static_cast<uint64_t>(nc) * p.K);
+                stream.synchronize();
+            }
+        }
+
+        stream.zero(dev_c, 0, c_bytes);
+        stream.upload(host_a, 0, dev_a, 0, a_pack.size());
+        stream.synchronize();
+
+        g2m::DirectPlan plan(rt);
+        plan.add_mme(tmpl, dev_a.address(), dev_b.address(), dev_c.address(), dev_c.address());
+        (void)plan.run();
+        stream.download(dev_c, 0, host_c, 0, c_bytes);
+        stream.synchronize();
+
+        const std::vector<float> got =
+            unpack_values(static_cast<const uint8_t*>(host_c.data()), c_elems, p.dtype_out);
+        bool all_finite = true;
+        for (size_t i = 0; i < c_elems; ++i) {
+            if (!std::isfinite(got[i])) {
+                all_finite = false;
+                break;
+            }
+        }
+
+        // Exact FP64 CPU reference for every M row over the stratified N columns.
+        std::vector<double> row_dot(static_cast<size_t>(sc.M), 0.0);
+        std::vector<double> row_nr(static_cast<size_t>(sc.M), 0.0);
+        std::vector<double> row_ng(static_cast<size_t>(sc.M), 0.0);
+        std::vector<float> b_col(static_cast<size_t>(p.K), 0.0f);
+        double g_dot = 0.0, g_nr = 0.0, g_ng = 0.0, max_abs = 0.0;
+        for (size_t j = 0; j < strat_cols.size(); ++j) {
+            const uint32_t n = strat_cols[j];
+            const uint8_t* b_bytes = sampled_b.data() + j * static_cast<size_t>(p.K);
+            for (uint32_t k = 0; k < p.K; ++k) b_col[k] = fp8_deq[b_bytes[k]];
+            for (uint32_t m = 0; m < sc.M; ++m) {
+                const float* ar = a_ref.data() + static_cast<size_t>(m) * p.K;
+                double acc = 0.0;
+                for (uint32_t k = 0; k < p.K; ++k) {
+                    acc += static_cast<double>(ar[k]) * static_cast<double>(b_col[k]);
+                }
+                const double g = static_cast<double>(got[static_cast<size_t>(m) * p.N + n]);
+                row_dot[m] += acc * g;
+                row_nr[m] += acc * acc;
+                row_ng[m] += g * g;
+                g_dot += acc * g;
+                g_nr += acc * acc;
+                g_ng += g * g;
+                max_abs = std::max(max_abs, std::fabs(acc - g));
+            }
+        }
+        double min_row_cos = 1.0;
+        uint32_t worst_row = 0u;
+        for (uint32_t m = 0; m < sc.M; ++m) {
+            const double r_cos = (row_nr[m] > 0.0 && row_ng[m] > 0.0)
+                                     ? (row_dot[m] / (std::sqrt(row_nr[m]) * std::sqrt(row_ng[m])))
+                                     : 0.0;
+            if (r_cos < min_row_cos) {
+                min_row_cos = r_cos;
+                worst_row = m;
+            }
+        }
+        const double global_cos = (g_nr > 0.0 && g_ng > 0.0)
+                                      ? (g_dot / (std::sqrt(g_nr) * std::sqrt(g_ng)))
+                                      : 0.0;
+        const bool ok = all_finite && (min_row_cos >= 0.999998) && (global_cos >= 0.999999);
+        std::printf("%s | %s | %zu | %.6f | %.6f | %u | %.6f | %s\n",
+                    sc.name, g2m::mme_geometry_name(geo), tmpl.descs.size() / 2u,
+                    min_row_cos, global_cos, worst_row, max_abs, ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        check(all_finite, std::string("P0.2 L1 ") + sc.name + ": all C elements finite");
+        check(min_row_cos >= 0.999998,
+              std::string("P0.2 L1 ") + sc.name + ": min_row_cos " + std::to_string(min_row_cos) +
+                  " >= 0.999998");
+        check(global_cos >= 0.999999,
+              std::string("P0.2 L1 ") + sc.name + ": global_cos " + std::to_string(global_cos) +
+                  " >= 0.999999");
+    }
+    std::printf("test_mme_synth P0.2 silicon summary: checks=%d failures=%d\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool silicon = false;
+    bool p01_silicon = false;
+    bool p02_silicon = false;
+    bool bench_tb = false;
+    int module_id = 0;
+    std::string compare_dir;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--silicon") {
+            silicon = true;
+        } else if (arg == "--p01-silicon") {
+            p01_silicon = true;
+        } else if (arg == "--p02-silicon") {
+            p02_silicon = true;
+        } else if (arg == "--bench-tb") {
+            bench_tb = true;
+        } else if (arg == "--module") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[test_mme_synth] --module requires a value\n");
+                return 2;
+            }
+            module_id = std::atoi(argv[++i]);
+            if (module_id < 0 || module_id > 3) {
+                std::fprintf(stderr, "[test_mme_synth] --module must be in {0,1,2,3}, got %d\n", module_id);
+                return 2;
+            }
+        } else if (arg == "--compare-dir") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[test_mme_synth] --compare-dir requires a path\n");
+                return 2;
+            }
+            compare_dir = argv[++i];
+        } else {
+            std::fprintf(stderr, "[test_mme_synth] unknown argument: %s\n", arg.c_str());
+            return 2;
+        }
+    }
+
+    if (p01_silicon) {
+        return run_p01_silicon(module_id);
+    }
+    if (p02_silicon) {
+        return run_p02_silicon(module_id);
+    }
+    if (silicon) {
+        return run_l1_silicon(module_id, compare_dir, bench_tb);
+    }
+    // Host-only Wave M5-P0.1 / M5-P0.2 template-table validation runs before the L0 CPU matrix;
+    // it shares g_checks/g_failures, so run_l0_cpu() reports the combined verdict.
+    run_l0_m5_p01_templates();
+    run_l0_m5_p02_templates();
+    return run_l0_cpu();
+}

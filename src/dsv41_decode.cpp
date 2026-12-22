@@ -716,13 +716,35 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
         (cur_prefill_total_hint_ >= start_pos + T && cur_prefill_total_hint_ <= kv_.stage_max_seq)
             ? cur_prefill_total_hint_
             : (start_pos + T);
-    if (is_prefill && host_kv_.enabled() &&
-        host_kv_.slot_region(kv_slot) == KvHbmRegion::PrefillStage &&
-        kv_.prefill_stage_active()) {
-        int need_r2 = 0, need_r1 = 0;
-        KvGeometry::stage_caps_for_tokens(start_pos + T, need_r2, need_r1);
-        if (need_r2 > kv_.stage_cmp_cap(0) || need_r1 > kv_.stage_cmp_cap(3)) {
-            host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens);
+    if (is_prefill && host_kv_.enabled()) {
+        bool local_in_st = (host_kv_.slot_region(kv_slot) == KvHbmRegion::PrefillStage) && kv_.prefill_stage_active();
+        bool local_need_grow = false;
+        if (local_in_st) {
+            int need_r2 = 0, need_r1 = 0;
+            KvGeometry::stage_caps_for_tokens(start_pos + T, need_r2, need_r1);
+            local_need_grow = (need_r2 > kv_.stage_cmp_cap(0) || need_r1 > kv_.stage_cmp_cap(3));
+        }
+        if (!dp_mode && comm_ && cfg_.world_size > 1) {
+            const bool all_in_st = all_ranks_agree_and(local_in_st);
+            if (!all_in_st) {
+                if (local_in_st) {
+                    host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::Decode);
+                }
+            } else if (!all_ranks_agree_and(!local_need_grow)) {
+                const bool local_grow =
+                    local_need_grow
+                        ? (host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage,
+                                                       dyn_upg_tokens) &&
+                           kv_.prefill_stage_active())
+                        : true;
+                if (!all_ranks_agree_and(local_grow)) {
+                    if (kv_.prefill_stage_active()) {
+                        host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::Decode);
+                    }
+                }
+            }
+        } else if (local_need_grow) {
+            (void)host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens);
         }
     }
     bool dyn_in_stage = is_prefill && host_kv_.enabled() &&
@@ -937,7 +959,32 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
                     }
                 }
                 std::vector<int> sarr(size_t(T), kv_slot);
-                if (!host_kv_.try_sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l)) {
+                const bool local_remapped =
+                    host_kv_.try_sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l);
+                if (is_prefill && !dp_mode && comm_ && cfg_.world_size > 1) {
+                    if (!all_ranks_agree_and(local_remapped)) {
+                        const bool local_upg =
+                            kv_.has_prefill_stage() && dyn_upg_tokens <= kv_.stage_max_seq &&
+                            host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens) &&
+                            kv_.prefill_stage_active();
+                        if (all_ranks_agree_and(local_upg)) {
+                            // Ranks where local_remapped==true overwrote device sc_.c_idxs with Decode physical IDs;
+                            // restore logical IDs before PrefillStage linear attention reads them!
+                            if (local_remapped && host_kv_.has_cached_logical_cidxs(T)) {
+                                host_kv_.restore_last_logical_cidxs(rt_, sc_.c_idxs, T);
+                            }
+                            host_kv_.record_stage_upgrade();
+                            dyn_in_stage = true;
+                        } else {
+                            if (local_upg && kv_.prefill_stage_active()) {
+                                host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::Decode);
+                            }
+                            if (!local_remapped) {
+                                host_kv_.sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l);
+                            }
+                        }
+                    }
+                } else if (!local_remapped) {
                     if (is_prefill && kv_.has_prefill_stage() && dyn_upg_tokens <= kv_.stage_max_seq &&
                         host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens) &&
                         kv_.prefill_stage_active()) {
@@ -967,7 +1014,32 @@ Dsv41StepResult Dsv41Engine::run_forward_dynamic(int kv_slot,
             }
             if (is_idx_src_l) {
                 std::vector<int> sarr(size_t(T), kv_slot);
-                if (!host_kv_.try_sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l)) {
+                const bool local_remapped =
+                    host_kv_.try_sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l);
+                if (is_prefill && !dp_mode && comm_ && cfg_.world_size > 1) {
+                    if (!all_ranks_agree_and(local_remapped)) {
+                        const bool local_upg =
+                            kv_.has_prefill_stage() && dyn_upg_tokens <= kv_.stage_max_seq &&
+                            host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens) &&
+                            kv_.prefill_stage_active();
+                        if (all_ranks_agree_and(local_upg)) {
+                            // Ranks where local_remapped==true overwrote device sc_.c_idxs with Decode physical IDs;
+                            // restore logical IDs before PrefillStage linear attention reads them!
+                            if (local_remapped && host_kv_.has_cached_logical_cidxs(T)) {
+                                host_kv_.restore_last_logical_cidxs(rt_, sc_.c_idxs, T);
+                            }
+                            host_kv_.record_stage_upgrade();
+                            dyn_in_stage = true;
+                        } else {
+                            if (local_upg && kv_.prefill_stage_active()) {
+                                host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::Decode);
+                            }
+                            if (!local_remapped) {
+                                host_kv_.sync_and_remap_c_idxs(rt_, syn_st_, kv_, kv_owner_l, sarr.data(), T, sc_.c_idxs, l);
+                            }
+                        }
+                    }
+                } else if (!local_remapped) {
                     if (is_prefill && kv_.has_prefill_stage() && dyn_upg_tokens <= kv_.stage_max_seq &&
                         host_kv_.ensure_slot_region(rt_, syn_st_, kv_, kv_slot, KvHbmRegion::PrefillStage, dyn_upg_tokens) &&
                         kv_.prefill_stage_active()) {
@@ -2691,6 +2763,7 @@ void Dsv41Engine::gather_tp4_logits(int first_slot, int count) {
 }
 
 void Dsv41Engine::gather_tp4_verify_topk(int n_slots) {
+    last_verify_has_sparse_ = false;
     EpCommunicator* const tpc = tp_comm_eff();
     if (!use_tp4_dense_ || !tpc || n_slots <= 0) return;
     drain_c1_commit();
@@ -2702,6 +2775,7 @@ void Dsv41Engine::gather_tp4_verify_topk(int n_slots) {
     tpc->all_gather(sc_.argmax_val, sc_.tp4_ag_val, n_elems, hcclFloat32);
     tpc->all_gather(sc_.argmax_idx, sc_.tp4_ag_idx, n_elems, hcclInt32);
     tpc->synchronize();
+    last_verify_has_sparse_ = true;
 }
 
 void Dsv41Engine::download_slot_logits(int slot, std::vector<float>& out) {
@@ -2761,7 +2835,8 @@ bool Dsv41Engine::download_verify_topk_sparse_range(int first_slot, int n_slots,
     }
     drain_c1_commit();
     if (use_tp4_dense_ && comm_) {
-        if (!use_two_stage_lmhead_ || fp8_head_addr_ == 0 || first_slot != 0 || n_slots > 12) {
+        if (!last_verify_has_sparse_ || !use_two_stage_lmhead_ || fp8_head_addr_ == 0 ||
+            first_slot != 0 || n_slots > 12) {
             return false;
         }
         const size_t rank_elems = size_t(n_slots) * 24u * 64u;

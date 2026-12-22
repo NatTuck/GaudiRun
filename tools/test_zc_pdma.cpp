@@ -1,5 +1,5 @@
 // Phase 4A W1.2 L1 Hardware Test: Zero-Copy PDMA DevVA Scatter (sync + async + >4 MiB + >512 + fail-closed VA).
-// Run on single Gaudi2 module (e.g. Module 0): ./build/test_zc_pdma [module_id]
+// Run on single Gaudi2 module (e.g. Module 0 on g2m_4a): ./build/test_zc_pdma [module_id]
 #include "g2m/direct_mme.hpp"
 #include "g2m/graph.hpp"
 #include "g2m/runtime.hpp"

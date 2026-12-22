@@ -11,9 +11,9 @@ class DirectRuntime;
 class ShmCoord;
 
 struct alignas(64) FastArShmArena {
-    static constexpr uint64_t kMagic = 0x4453563446415231ull;  // "DSV4FAR1"
+    static constexpr uint64_t kMagic = 0x47324D4641523031ull;  // "G2MFAR01"
     static constexpr int kMaxRanks = 8;
-    static constexpr size_t kMaxElems = 8u * 5120u;  // Up to T=8 * 5120 BF16 (80 KiB/rank)
+    static constexpr size_t kMaxElems = 65536u;  // Generic BF16 staging capacity (128 KiB/rank)
 
     struct alignas(64) SeqSlot {
         std::atomic<uint64_t> v{0};

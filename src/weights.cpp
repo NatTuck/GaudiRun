@@ -83,6 +83,7 @@ struct Fd {
 
 struct ParsedG2w {
     std::string header;
+    std::string format;
     uint64_t data_start = 0;
     uint64_t data_bytes = 0;
     std::map<std::string, WeightEntry> entries;
@@ -92,7 +93,9 @@ ParsedG2w parse_g2w_header(const std::string& path) {
     Fd f(path);
     char magic[16];
     f.read_exact(magic, 16, 0);
-    if (std::memcmp(magic, "G2MW0001", 8) != 0)
+    const bool is_g2mw = (std::memcmp(magic, "G2MW0001", 8) == 0);
+    const bool is_g2ew = (std::memcmp(magic, "G2EW0001", 8) == 0);
+    if (!is_g2mw && !is_g2ew)
         throw std::runtime_error("g2w: bad magic in " + path);
     uint64_t n = 0;
     std::memcpy(&n, magic + 8, 8);
@@ -101,8 +104,9 @@ ParsedG2w parse_g2w_header(const std::string& path) {
     out.header.resize(n);
     f.read_exact(out.header.data(), n, 16);
     const auto j = nlohmann::json::parse(out.header);
-    if (j.at("format") != "g2m-weights-1")
-        throw std::runtime_error("g2w: unsupported format");
+    out.format = j.at("format").get<std::string>();
+    if (out.format != "g2m-weights-1" && out.format != "g2e-weights-1" && out.format != "g2m-weights-2")
+        throw std::runtime_error("g2w: unsupported format " + out.format);
     out.data_start = j.at("data_start").get<uint64_t>();
     out.data_bytes = j.at("data_bytes").get<uint64_t>();
     for (const auto& [name, t] : j.at("tensors").items()) {
@@ -168,6 +172,7 @@ int parse_layer_moe_idx(const std::string& name) {
 WeightPack::WeightPack(std::string path) : path_(std::move(path)) {
     auto p = parse_g2w_header(path_);
     header_ = std::move(p.header);
+    format_ = std::move(p.format);
     data_start_ = p.data_start;
     data_bytes_ = p.data_bytes;
     entries_ = std::move(p.entries);
@@ -178,6 +183,7 @@ WeightPack::WeightPack(std::string path_a, std::string path_b)
     auto pa = parse_g2w_header(path_);
     auto pb = parse_g2w_header(path_b_);
     header_ = std::move(pa.header);
+    format_ = std::move(pa.format);
     data_start_ = pa.data_start;
     data_start_b_ = pb.data_start;
 
@@ -218,21 +224,12 @@ void WeightPack::set_ep4_permutation(int rank,
                                      std::vector<std::vector<int>> perm_by_layer,
                                      int e_loc,
                                      int world_size) {
-    if (ep8_paths.size() != 8)
-        throw std::invalid_argument("g2w ep_perm: expected 8 EP8 shard paths");
-    if (world_size != 4 && world_size != 8)
+    if (ep8_paths.empty())
+        throw std::invalid_argument("g2w ep_perm: expected non-empty shard paths");
+    if (world_size <= 0 || (world_size & (world_size - 1)) != 0)
         throw std::invalid_argument("g2w ep_perm: unsupported world_size");
-    const int base_e_loc = 384 / world_size;
-    if (rank < 0 || rank >= world_size)
-        throw std::invalid_argument("g2w ep_perm: invalid rank");
-    if (e_loc < base_e_loc || e_loc > 128)
-        throw std::invalid_argument("g2w ep_perm: invalid e_loc");
-    for (const auto& pl : perm_by_layer) {
-        if (int(pl.size()) != world_size * e_loc)
-            throw std::invalid_argument("g2w ep_perm: layer perm size mismatch with world_size * e_loc");
-    }
     ep8_shards_.clear();
-    ep8_shards_.reserve(8);
+    ep8_shards_.reserve(ep8_paths.size());
     for (const auto& p : ep8_paths) {
         auto parsed = parse_g2w_header(p);
         ShardMeta sm;
@@ -241,11 +238,30 @@ void WeightPack::set_ep4_permutation(int rank,
         sm.entries = std::move(parsed.entries);
         ep8_shards_.push_back(std::move(sm));
     }
+    ep_num_shards_ = uint64_t(ep8_shards_.size());
+    ep_experts_per_shard_ = 0;
+    for (const auto& [name, ent] : ep8_shards_[0].entries) {
+        if (parse_layer_moe_idx(name) >= 0 && !ent.shape.empty() && ent.shape[0] > 0) {
+            ep_experts_per_shard_ = ent.shape[0];
+            break;
+        }
+    }
+    if (ep_experts_per_shard_ == 0)
+        throw std::invalid_argument("g2w ep_perm: could not infer experts per shard from shard 0");
+    ep_total_experts_ = ep_num_shards_ * ep_experts_per_shard_;
+    const int base_e_loc = int(ep_total_experts_ / uint64_t(world_size));
+    if (rank < 0 || rank >= world_size)
+        throw std::invalid_argument("g2w ep_perm: invalid rank");
+    if (e_loc < base_e_loc || e_loc > int(ep_total_experts_))
+        throw std::invalid_argument("g2w ep_perm: invalid e_loc");
+    for (const auto& pl : perm_by_layer) {
+        if (int(pl.size()) != world_size * e_loc)
+            throw std::invalid_argument("g2w ep_perm: layer perm size mismatch with world_size * e_loc");
+    }
     ep4_rank_ = rank;
     ep4_e_loc_ = e_loc;
     ep4_perm_ = std::move(perm_by_layer);
     ep4_permuted_ = true;
-    // Update local tensor shapes & byte sizes for all 40 layers' routed MoE weights when e_loc != base_e_loc
     if (ep4_e_loc_ != base_e_loc) {
         for (auto& [name, ent] : entries_) {
             const int layer = parse_layer_moe_idx(name);
@@ -262,14 +278,14 @@ void WeightPack::set_tp_moe_slice(int tp_rank,
                                   int tp_world,
                                   std::vector<std::string> ep8_paths,
                                   bool pad_w13_256) {
-    if (ep8_paths.size() != 8)
-        throw std::invalid_argument("g2w tp_moe: expected 8 EP8 shard paths");
-    if (tp_world != 4 && tp_world != 8)
+    if (ep8_paths.empty())
+        throw std::invalid_argument("g2w tp_moe: expected non-empty shard paths");
+    if (tp_world <= 0 || (tp_world & (tp_world - 1)) != 0)
         throw std::invalid_argument("g2w tp_moe: unsupported tp_world");
     if (tp_rank < 0 || tp_rank >= tp_world)
         throw std::invalid_argument("g2w tp_moe: invalid tp_rank");
     ep8_shards_.clear();
-    ep8_shards_.reserve(8);
+    ep8_shards_.reserve(ep8_paths.size());
     for (const auto& p : ep8_paths) {
         auto parsed = parse_g2w_header(p);
         ShardMeta sm;
@@ -278,6 +294,17 @@ void WeightPack::set_tp_moe_slice(int tp_rank,
         sm.entries = std::move(parsed.entries);
         ep8_shards_.push_back(std::move(sm));
     }
+    ep_num_shards_ = uint64_t(ep8_shards_.size());
+    ep_experts_per_shard_ = 0;
+    for (const auto& [name, ent] : ep8_shards_[0].entries) {
+        if (parse_layer_moe_idx(name) >= 0 && !ent.shape.empty() && ent.shape[0] > 0) {
+            ep_experts_per_shard_ = ent.shape[0];
+            break;
+        }
+    }
+    if (ep_experts_per_shard_ == 0)
+        throw std::invalid_argument("g2w tp_moe: could not infer experts per shard from shard 0");
+    ep_total_experts_ = ep_num_shards_ * ep_experts_per_shard_;
     ep4_permuted_ = false;
     tp_moe_sliced_ = true;
     tp_moe_rank_ = tp_rank;
@@ -291,12 +318,12 @@ void WeightPack::set_tp_moe_slice(int tp_rank,
         if (rest == ".moe.w13.w" || rest == ".moe.w13.s") {
             const uint64_t dst_cols_raw = ent.shape[2] / uint64_t(tp_world);
             const uint64_t dst_cols = pad_w13_256 ? align_up(dst_cols_raw) : dst_cols_raw;
-            ent.shape[0] = 384ull;
+            ent.shape[0] = ep_total_experts_;
             ent.shape[2] = dst_cols;
             ent.bytes = ent.shape[0] * ent.shape[1] * ent.shape[2];
         } else if (rest == ".moe.w2.w" || rest == ".moe.w2.s") {
             const uint64_t dst_rows = ent.shape[1] / uint64_t(tp_world);
-            ent.shape[0] = 384ull;
+            ent.shape[0] = ep_total_experts_;
             ent.shape[1] = dst_rows;
             ent.bytes = ent.shape[0] * ent.shape[1] * ent.shape[2];
         }
@@ -327,7 +354,7 @@ uint64_t WeightPack::addr(const std::string& name) const {
 }
 
 UploadStats WeightPack::upload(const Device& device, const Stream& stream, uint64_t chunk) {
-    if (merged_ || ep4_permuted_ || tp_moe_sliced_) {
+    if (merged_ || ep4_permuted_ || tp_moe_sliced_ || !tensor_slices_.empty()) {
         return upload_filtered(device, stream, [](const std::string&) { return true; }, chunk);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -360,17 +387,23 @@ UploadStats WeightPack::upload_filtered(const Device& device,
                                         const Stream& stream,
                                         const std::function<bool(const std::string&)>& keep_fn,
                                         uint64_t chunk,
-                                        bool group_expert_layers) {
+                                        bool group_expert_layers,
+                                        const std::function<std::pair<int, int>(const std::string&)>& sort_key_fn) {
     const auto t0 = std::chrono::steady_clock::now();
-    // Order kept tensors by file_offset_a for sequential host pread bandwidth, or group l0..l39.moe.{w13,w2}.{w,s}
-    // contiguously across layers so a single static 3D TPC tensor addresses all 40 layers with ZERO ECB patching!
     std::vector<WeightEntry*> kept;
     kept.reserve(entries_.size());
     for (auto& kv : entries_) {
         kv.second.in_hbm = false;
         if (keep_fn(kv.first)) kept.push_back(&kv.second);
     }
-    if (group_expert_layers) {
+    if (sort_key_fn) {
+        std::sort(kept.begin(), kept.end(), [&](const WeightEntry* a, const WeightEntry* b) {
+            const auto ka = sort_key_fn(a->name);
+            const auto kb = sort_key_fn(b->name);
+            if (ka != kb) return ka < kb;
+            return a->file_offset_a < b->file_offset_a;
+        });
+    } else if (group_expert_layers) {
         auto moe_key = [](const std::string& name) -> std::pair<int, int> {
             if (name.size() > 8 && name[0] == 'l' && name[1] >= '0' && name[1] <= '9') {
                 const size_t dot = name.find('.');
@@ -455,8 +488,8 @@ UploadStats WeightPack::upload_filtered(const Device& device,
                     for (uint64_t i = a; i < b; ++i) {
                         const uint64_t le = le_begin + i;
                         const int orig_e = perm[size_t(ep4_rank_ * ep4_e_loc_ + int(le))];
-                        const int sh = orig_e / 48;
-                        const int se = orig_e % 48;
+                        const int sh = orig_e / int(ep_experts_per_shard_);
+                        const int se = orig_e % int(ep_experts_per_shard_);
                         const auto& sm = ep8_shards_[size_t(sh)];
                         const auto& se_ent = sm.entries.at(name);
                         const uint64_t off = sm.data_start + se_ent.file_offset_a + uint64_t(se) * bytes_per_e;
@@ -498,8 +531,8 @@ UploadStats WeightPack::upload_filtered(const Device& device,
                     const uint64_t b = std::min(e_count, a + piece);
                     for (uint64_t i = a; i < b; ++i) {
                         const uint64_t orig_e = e_begin + i;
-                        const size_t sh = size_t(orig_e / 48ull);
-                        const uint64_t se = orig_e % 48ull;
+                        const size_t sh = size_t(orig_e / ep_experts_per_shard_);
+                        const uint64_t se = orig_e % ep_experts_per_shard_;
                         const auto& sm = ep8_shards_[sh];
                         const auto& se_ent = sm.entries.at(name);
                         const uint8_t* src_e = tp_mmaps[sh]->ptr + sm.data_start + se_ent.file_offset_a + se * src_exp_bytes;
@@ -524,15 +557,16 @@ UploadStats WeightPack::upload_filtered(const Device& device,
         if (failure) std::rethrow_exception(failure);
     };
 
+    std::unique_ptr<RoMmap> slice_mm;
     for (auto* e : kept) {
         const int tp_layer = tp_moe_sliced_ ? parse_layer_moe_idx(e->name) : -1;
         const int layer = ep4_permuted_ ? parse_layer_moe_idx(e->name) : -1;
         const uint64_t el = uint64_t(ep4_e_loc_);
-        if (tp_layer >= 0 && !e->shape.empty() && e->shape[0] == 384ull) {
-            const uint64_t bytes_per_e = e->bytes / 384ull;
+        if (tp_layer >= 0 && !e->shape.empty() && e->shape[0] == ep_total_experts_) {
+            const uint64_t bytes_per_e = e->bytes / ep_total_experts_;
             const uint64_t chunk_e = std::max<uint64_t>(1ull, st_cap / bytes_per_e);
-            for (uint64_t le = 0; le < 384ull; ) {
-                const uint64_t cnt = std::min<uint64_t>(chunk_e, 384ull - le);
+            for (uint64_t le = 0; le < ep_total_experts_; ) {
+                const uint64_t cnt = std::min<uint64_t>(chunk_e, ep_total_experts_ - le);
                 const uint64_t n = cnt * bytes_per_e;
                 auto& buf = staging[seq & 1];
                 auto& ev = copied[seq & 1];
@@ -557,6 +591,53 @@ UploadStats WeightPack::upload_filtered(const Device& device,
                 ev.record(stream);
                 ++seq;
                 le += cnt;
+            }
+        } else if (tensor_slices_.count(e->name) != 0) {
+            const auto& spec = tensor_slices_.at(e->name);
+            const auto& orig_shape = orig_shapes_.at(e->name);
+            const int rank_d = int(orig_shape.size());
+            const int ax = (spec.axis < 0) ? (rank_d - 1) : spec.axis;
+            uint64_t outer = 1;
+            for (int d = 0; d < ax; ++d) outer *= orig_shape[size_t(d)];
+            const uint64_t src_dim = orig_shape[size_t(ax)];
+            const uint64_t dst_dim = e->shape[size_t(ax)];
+            uint64_t inner = dtype_bytes(e->dtype);
+            for (int d = ax + 1; d < rank_d; ++d) inner *= orig_shape[size_t(d)];
+            const uint64_t src_row_b = src_dim * inner;
+            const uint64_t dst_row_b = dst_dim * inner;
+            const uint64_t copy_b = spec.count * inner;
+            const uint64_t pad_b = dst_row_b - copy_b;
+            const uint64_t off_b = spec.offset * inner;
+            const uint64_t base_file = data_start_ + e->file_offset_a;
+            const uint64_t rows_per_chunk = std::max<uint64_t>(1ull, st_cap / dst_row_b);
+            if (!slice_mm) slice_mm = std::make_unique<RoMmap>(path_);
+            for (uint64_t r0 = 0; r0 < outer; ) {
+                const uint64_t rcnt = std::min<uint64_t>(rows_per_chunk, outer - r0);
+                const uint64_t n = rcnt * dst_row_b;
+                auto& buf = staging[seq & 1];
+                auto& ev = copied[seq & 1];
+                if (ev.recorded()) ev.synchronize();
+                uint8_t* dst_p = static_cast<uint8_t*>(buf.data());
+                const uint64_t nt = std::min<uint64_t>(kReaders, rcnt);
+                const uint64_t piece = (rcnt + nt - 1) / nt;
+                std::vector<std::thread> ths;
+                for (uint64_t t = 0; t < nt && t * piece < rcnt; ++t) {
+                    ths.emplace_back([&, t] {
+                        const uint64_t a = t * piece;
+                        const uint64_t b = std::min(rcnt, a + piece);
+                        for (uint64_t i = a; i < b; ++i) {
+                            const uint8_t* src_r = slice_mm->ptr + base_file + (r0 + i) * src_row_b + off_b;
+                            uint8_t* dst_r = dst_p + i * dst_row_b;
+                            std::memcpy(dst_r, src_r, copy_b);
+                            if (pad_b > 0) std::memset(dst_r + copy_b, 0, pad_b);
+                        }
+                    });
+                }
+                for (auto& th : ths) th.join();
+                stream.upload(buf, 0, *arena_, e->offset + r0 * dst_row_b, n);
+                ev.record(stream);
+                ++seq;
+                r0 += rcnt;
             }
         } else {
             stream_segment(fa, data_start_ + e->file_offset_a, e->offset, e->bytes_a);
@@ -584,7 +665,7 @@ std::vector<uint8_t> WeightPack::read(const std::string& name) const {
 void WeightPack::read_into(const std::string& name, void* dst) const {
     const auto& e = at(name);
     const int tp_layer = tp_moe_sliced_ ? parse_layer_moe_idx(name) : -1;
-    if (tp_layer >= 0 && !e.shape.empty() && e.shape[0] == 384ull) {
+    if (tp_layer >= 0 && !e.shape.empty() && e.shape[0] == ep_total_experts_) {
         const size_t dot = name.find('.');
         const std::string rest = (dot != std::string::npos) ? name.substr(dot) : std::string();
         const bool is_w13 = (rest == ".moe.w13.w" || rest == ".moe.w13.s");
@@ -599,20 +680,20 @@ void WeightPack::read_into(const std::string& name, void* dst) const {
         const uint64_t row_off = is_w13 ? 0ull : (uint64_t(tp_moe_rank_) * dst_rows);
         const uint64_t col_off = is_w13 ? (uint64_t(tp_moe_rank_) * dst_cols_raw) : 0ull;
         std::vector<std::unique_ptr<RoMmap>> mmaps;
-        mmaps.reserve(8);
+        mmaps.reserve(ep8_shards_.size());
         for (const auto& sm : ep8_shards_) mmaps.push_back(std::make_unique<RoMmap>(sm.path));
-        const uint64_t piece = (384ull + kReaders - 1) / kReaders;
+        const uint64_t piece = (ep_total_experts_ + kReaders - 1) / kReaders;
         std::vector<std::thread> readers;
         std::exception_ptr failure;
         std::mutex failure_lock;
-        for (uint64_t t = 0; t < kReaders && t * piece < 384ull; ++t) {
+        for (uint64_t t = 0; t < kReaders && t * piece < ep_total_experts_; ++t) {
             readers.emplace_back([&, t] {
                 try {
                     const uint64_t a = t * piece;
-                    const uint64_t b = std::min<uint64_t>(384ull, a + piece);
+                    const uint64_t b = std::min<uint64_t>(ep_total_experts_, a + piece);
                     for (uint64_t orig_e = a; orig_e < b; ++orig_e) {
-                        const size_t sh = size_t(orig_e / 48ull);
-                        const uint64_t se = orig_e % 48ull;
+                        const size_t sh = size_t(orig_e / ep_experts_per_shard_);
+                        const uint64_t se = orig_e % ep_experts_per_shard_;
                         const auto& sm = ep8_shards_[sh];
                         const auto& se_ent = sm.entries.at(name);
                         const uint8_t* src_e = mmaps[sh]->ptr + sm.data_start + se_ent.file_offset_a + se * src_exp_bytes;
@@ -656,8 +737,8 @@ void WeightPack::read_into(const std::string& name, void* dst) const {
                     const uint64_t b = std::min<uint64_t>(el, a + piece);
                     for (uint64_t le = a; le < b; ++le) {
                         const int orig_e = perm[size_t(ep4_rank_ * ep4_e_loc_ + int(le))];
-                        const int sh = orig_e / 48;
-                        const int se = orig_e % 48;
+                        const int sh = orig_e / int(ep_experts_per_shard_);
+                        const int se = orig_e % int(ep_experts_per_shard_);
                         const auto& sm = ep8_shards_[size_t(sh)];
                         const auto& se_ent = sm.entries.at(name);
                         const uint64_t off = sm.data_start + se_ent.file_offset_a + uint64_t(se) * bytes_per_e;
@@ -673,6 +754,43 @@ void WeightPack::read_into(const std::string& name, void* dst) const {
         if (failure) std::rethrow_exception(failure);
         return;
     }
+    if (tensor_slices_.count(name) != 0) {
+        const auto& spec = tensor_slices_.at(name);
+        const auto& orig_shape = orig_shapes_.at(name);
+        const int rank_d = int(orig_shape.size());
+        const int ax = (spec.axis < 0) ? (rank_d - 1) : spec.axis;
+        uint64_t outer = 1;
+        for (int d = 0; d < ax; ++d) outer *= orig_shape[size_t(d)];
+        const uint64_t src_dim = orig_shape[size_t(ax)];
+        const uint64_t dst_dim = e.shape[size_t(ax)];
+        uint64_t inner = dtype_bytes(e.dtype);
+        for (int d = ax + 1; d < rank_d; ++d) inner *= orig_shape[size_t(d)];
+        const uint64_t src_row_b = src_dim * inner;
+        const uint64_t dst_row_b = dst_dim * inner;
+        const uint64_t copy_b = spec.count * inner;
+        const uint64_t pad_b = dst_row_b - copy_b;
+        const uint64_t off_b = spec.offset * inner;
+        const uint64_t base_file = data_start_ + e.file_offset_a;
+        RoMmap mm(path_);
+        uint8_t* dst_p = static_cast<uint8_t*>(dst);
+        const uint64_t nt = std::min<uint64_t>(kReaders, outer);
+        const uint64_t piece = (outer + nt - 1) / nt;
+        std::vector<std::thread> ths;
+        for (uint64_t t = 0; t < nt && t * piece < outer; ++t) {
+            ths.emplace_back([&, t] {
+                const uint64_t a = t * piece;
+                const uint64_t b = std::min(outer, a + piece);
+                for (uint64_t r = a; r < b; ++r) {
+                    const uint8_t* src_r = mm.ptr + base_file + r * src_row_b + off_b;
+                    uint8_t* dst_r = dst_p + r * dst_row_b;
+                    std::memcpy(dst_r, src_r, copy_b);
+                    if (pad_b > 0) std::memset(dst_r + copy_b, 0, pad_b);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        return;
+    }
     Fd fa(path_);
     fa.read_parallel(dst, e.bytes_a, data_start_ + e.file_offset_a);
     if (merged_ && e.bytes_b > 0) {
@@ -681,14 +799,49 @@ void WeightPack::read_into(const std::string& name, void* dst) const {
     }
 }
 
+void WeightPack::set_tensor_slice(const std::string& name, const TensorSliceSpec& spec) {
+    auto it = entries_.find(name);
+    if (it == entries_.end()) throw std::invalid_argument("g2w: missing tensor for slice: " + name);
+    WeightEntry& e = it->second;
+    if (merged_ || e.file_offset_b != 0 || e.bytes_b != 0)
+        throw std::invalid_argument("g2w: cannot slice merged tensor: " + name);
+    if (tensor_slices_.count(name) != 0)
+        throw std::invalid_argument("g2w: tensor already sliced: " + name);
+    const int rank_d = int(e.shape.size());
+    if (rank_d < 1)
+        throw std::invalid_argument("g2w: tensor rank < 1 for slice: " + name);
+    const int ax = (spec.axis < 0) ? (rank_d - 1) : spec.axis;
+    if (ax < 0 || ax >= rank_d)
+        throw std::invalid_argument("g2w: unsupported slice axis for " + name);
+    if (spec.count == 0 || spec.offset + spec.count > e.shape[size_t(ax)])
+        throw std::invalid_argument("g2w: slice out of bounds for " + name);
+    const uint64_t pad_a = (spec.pad_align > 1) ? spec.pad_align : 1ull;
+    const uint64_t dst_dim = ((spec.count + pad_a - 1ull) / pad_a) * pad_a;
+    if (ax == 0 && dst_dim == spec.count) {
+        // Fast contiguous axis-0 slice via direct file offset adjustment.
+        set_tensor_row_slice(name, spec.offset, spec.count);
+        return;
+    }
+    orig_shapes_[name] = e.shape;
+    e.shape[size_t(ax)] = dst_dim;
+    uint64_t elems = 1;
+    for (auto d : e.shape) elems *= d;
+    e.bytes = elems * dtype_bytes(e.dtype);
+    e.bytes_a = e.bytes;
+    TensorSliceSpec norm = spec;
+    norm.axis = ax;
+    norm.pad_align = pad_a;
+    tensor_slices_[name] = norm;
+}
+
 void WeightPack::set_tensor_row_slice(const std::string& name, uint64_t row_start, uint64_t row_count) {
     auto it = entries_.find(name);
     if (it == entries_.end()) throw std::invalid_argument("g2m: missing tensor for row slice: " + name);
     WeightEntry& e = it->second;
     if (e.file_offset_b != 0 || e.bytes_b != 0)
         throw std::invalid_argument("g2m: cannot row-slice merged tensor: " + name);
-    if (e.shape.size() < 2 || e.shape[0] == 0)
-        throw std::invalid_argument("g2m: tensor rank < 2 for row slice: " + name);
+    if (e.shape.empty() || e.shape[0] == 0)
+        throw std::invalid_argument("g2m: tensor rank < 1 for row slice: " + name);
     if (row_count == 0 || row_start + row_count > e.shape[0])
         throw std::invalid_argument("g2m: row slice out of bounds for " + name);
     const uint64_t row_bytes = e.bytes_a / e.shape[0];

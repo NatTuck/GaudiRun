@@ -12,9 +12,9 @@ namespace g2m {
 enum class FlightKind : uint16_t {
     PrefillChunk = 1,
     DecodeC1 = 2,
-    DSparkC1 = 3,
+    SpecDecodeC1 = 3,
     DecodeDp = 4,
-    DSparkDp = 5,
+    SpecDecodeDp = 5,
     ErrorEvent = 6,
 };
 

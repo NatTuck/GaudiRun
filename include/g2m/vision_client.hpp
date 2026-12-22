@@ -22,8 +22,12 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <functional>
 #include <mutex>
 #include <netdb.h>
+#ifdef h_addr
+#undef h_addr
+#endif
 #include <poll.h>
 #include <signal.h>
 #include <string>
@@ -238,10 +242,12 @@ inline bool decode_http_chunked_body(const std::string& raw, std::string& out) {
 
 class VisionSidecarClient {
 public:
-    VisionSidecarClient(std::string primary_url, std::string fallback_url, int timeout_ms = 180000)
+    VisionSidecarClient(std::string primary_url, std::string fallback_url, int timeout_ms = 180000,
+                        uint64_t hidden_dim = 5120u)
         : primary_(std::move(primary_url)),
           fallback_(std::move(fallback_url)),
-          timeout_ms_(timeout_ms >= 100 ? timeout_ms : 180000) {
+          timeout_ms_(timeout_ms >= 100 ? timeout_ms : 180000),
+          hidden_dim_(hidden_dim != 0u ? hidden_dim : 5120u) {
         reclaim_dead_client_shm();
     }
 
@@ -253,11 +259,36 @@ public:
         cli_shm_files_.clear();
     }
 
-    bool enabled() const noexcept { return !primary_.empty(); }
-    const std::string& primary_endpoint() const noexcept { return primary_; }
+    // Wave P4.1: optional in-process image encoder (e.g. an HPU Direct-SCAL vision tower).
+    // Invoked on the HTTP worker thread; the callback itself must serialize any device work
+    // onto the engine thread. `allow_sidecar_fallback` requests a remote sidecar retry.
+    using LocalImageEncoderFn = std::function<bool(
+        const std::vector<VisionImageReqSpec>& specs,
+        std::vector<VisionEncodedSpan>& out_spans,
+        std::string& err, int& out_http_status, std::string& used_endpoint,
+        bool& allow_sidecar_fallback)>;
+
+    // Registered once at startup (before the HTTP listener starts).
+    void set_local_image_encoder(LocalImageEncoderFn fn, std::string label) {
+        std::lock_guard<std::mutex> lk(local_mu_);
+        local_image_encoder_ = fn;
+        local_label_ = label;
+        has_local_encoder_.store(bool(local_image_encoder_), std::memory_order_release);
+    }
+
+    bool enabled() const noexcept {
+        return has_local_encoder_.load(std::memory_order_acquire) || !primary_.empty() || !fallback_.empty();
+    }
+    const std::string& primary_endpoint() const noexcept {
+        if (!primary_.empty()) return primary_;
+        if (has_local_encoder_.load(std::memory_order_acquire)) return local_label_;
+        return primary_;
+    }
     const std::string& fallback_endpoint() const noexcept { return fallback_; }
+    bool has_remote_endpoint() const noexcept { return !primary_.empty() || !fallback_.empty(); }
     uint64_t failover_count() const noexcept { return failovers_.load(std::memory_order_relaxed); }
     uint64_t request_count() const noexcept { return requests_.load(std::memory_order_relaxed); }
+    uint64_t hidden_dim() const noexcept { return hidden_dim_; }
 
     bool encode_images(const std::vector<VisionImageReqSpec>& specs,
                        std::vector<VisionEncodedSpan>& out_spans,
@@ -267,6 +298,25 @@ public:
             err = "vision sidecar is not configured (--vision-endpoint is empty)";
             out_http_status = 400;
             return false;
+        }
+        if (has_local_encoder_.load(std::memory_order_acquire)) {
+            requests_.fetch_add(1, std::memory_order_relaxed);
+            bool allow_fb = false;
+            if (local_image_encoder_(specs, out_spans, err, out_http_status, used_endpoint, allow_fb)) {
+                return true;
+            }
+            if (!(allow_fb && has_remote_endpoint())) {
+                if (err.empty()) err = "local vision encoder failed";
+                if (out_http_status < 400 || out_http_status >= 600) out_http_status = 500;
+                return false;
+            }
+            failovers_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[vision_client] local encoder '%s' failed (%s); failing over to remote vision sidecar\n",
+                         local_label_.c_str(), err.c_str());
+            std::fflush(stderr);
+            out_spans.clear();
+            err.clear();
+            used_endpoint.clear();
         }
         auto make_payload = [&](const std::string& ep) {
             nlohmann::json body;
@@ -302,7 +352,7 @@ public:
             out_spans.reserve(arr.size());
             for (const auto& it : arr) {
                 VisionEncodedSpan sp;
-                if (!parse_span_json(it, sp, err, created_cli_paths)) {
+                if (!parse_span_json(it, sp, err, created_cli_paths, hidden_dim_)) {
                     cleanup_partial();
                     out_http_status = 502;
                     return false;
@@ -322,7 +372,13 @@ public:
                       VisionEncodedVideo& out_vid,
                       std::string& err, int& out_http_status, std::string& used_endpoint) {
         out_vid = VisionEncodedVideo{};
-        if (!enabled()) {
+        if (has_local_encoder_.load(std::memory_order_acquire)) {
+            if (primary_.empty() && fallback_.empty()) {
+                err = "video_url requires a vision sidecar endpoint";
+                out_http_status = 400;
+                return false;
+            }
+        } else if (!enabled()) {
             err = "vision sidecar is not configured (--vision-endpoint is empty)";
             out_http_status = 400;
             return false;
@@ -367,7 +423,7 @@ public:
                 vf.timestamp_sec = it.value("timestamp_sec", 0.0);
                 vf.label = it.value("label", std::string{});
                 vf.is_scene_cut = it.value("is_scene_cut", false);
-                if (!parse_span_json(it, vf.span, err, created_cli_paths)) {
+                if (!parse_span_json(it, vf.span, err, created_cli_paths, hidden_dim_)) {
                     cleanup_partial();
                     out_http_status = 502;
                     return false;
@@ -380,6 +436,56 @@ public:
             out_http_status = 502;
             return false;
         }
+        return true;
+    }
+
+    // Wave P4.1: atomically publish an in-process encoded BF16 span into
+    // /dev/shm/g2m_vis_cli_<pid>_<seq>.bin so worker ranks can zero-copy mmap it.
+    // Tracked in cli_shm_files_ and unlinked on release_spans() / destruction.
+    bool materialize_raw_span(const void* raw_data, size_t n_bytes, std::string& out_shm_path, std::string& err) {
+        if (raw_data == nullptr || n_bytes == 0) {
+            err = "materialize_raw_span: empty span payload";
+            return false;
+        }
+        const uint64_t seq = cli_shm_seq().fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::string final_path = "/dev/shm/g2m_vis_cli_" + std::to_string(long(::getpid())) + "_" +
+                                       std::to_string(seq) + ".bin";
+        const std::string tmp_path = final_path + ".tmp";
+        const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            err = std::string("failed to create local shm span ") + tmp_path + ": " + std::strerror(errno);
+            return false;
+        }
+        const uint8_t* src = static_cast<const uint8_t*>(raw_data);
+        size_t off = 0;
+        while (off < n_bytes) {
+            const ssize_t w = ::write(fd, src + off, n_bytes - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                (void)::unlink(tmp_path.c_str());
+                err = std::string("failed to write local shm span: ") + std::strerror(errno);
+                return false;
+            }
+            if (w == 0) {
+                ::close(fd);
+                (void)::unlink(tmp_path.c_str());
+                err = "failed to write local shm span: short write";
+                return false;
+            }
+            off += size_t(w);
+        }
+        ::close(fd);
+        if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+            (void)::unlink(tmp_path.c_str());
+            err = std::string("failed to publish local shm span: ") + std::strerror(errno);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cli_shm_mu_);
+            cli_shm_files_.insert(final_path);
+        }
+        out_shm_path = final_path;
         return true;
     }
 
@@ -406,6 +512,12 @@ public:
     }
 
 private:
+    // Shared monotonic sequence so inline + raw materialization never collide in one PID.
+    static std::atomic<uint64_t>& cli_shm_seq() noexcept {
+        static std::atomic<uint64_t> s_cli_shm_seq{0};
+        return s_cli_shm_seq;
+    }
+
     static bool pid_alive(pid_t pid) noexcept {
         if (pid <= 0) return false;
         if (::kill(pid, 0) == 0) return true;
@@ -447,8 +559,7 @@ private:
             err = "vision inline bf16_b64 decode failed or size mismatch";
             return false;
         }
-        static std::atomic<uint64_t> s_cli_shm_seq{0};
-        const uint64_t seq = s_cli_shm_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t seq = cli_shm_seq().fetch_add(1, std::memory_order_relaxed) + 1;
         const std::string final_path = "/dev/shm/g2m_vis_cli_" + std::to_string(long(::getpid())) + "_" +
                                        std::to_string(seq) + ".bin";
         const std::string tmp_path = final_path + ".tmp";
@@ -485,13 +596,13 @@ private:
     }
 
     bool parse_span_json(const nlohmann::json& it, VisionEncodedSpan& sp, std::string& err,
-                         std::vector<std::string>& created_cli_paths) {
+                         std::vector<std::string>& created_cli_paths, uint64_t hidden_dim = 5120u) {
         sp.n_tokens = it.at("n_tokens").get<int32_t>();
         sp.n_bytes = it.at("n_bytes").get<uint64_t>();
         sp.sha256_hex = it.at("sha256").get<std::string>();
         sp.shm_path = it.value("shm_path", std::string{});
         sp.cache_hit = it.value("cache_hit", false);
-        if (sp.n_tokens <= 0 || sp.n_bytes != uint64_t(sp.n_tokens) * 5120ull * 2ull) {
+        if (hidden_dim == 0 || sp.n_tokens <= 0 || sp.n_bytes != uint64_t(sp.n_tokens) * hidden_dim * 2ull) {
             err = "vision span byte size mismatch";
             return false;
         }
@@ -550,6 +661,16 @@ private:
             return true;
         };
 
+        if (primary_.empty()) {
+            // No primary configured (e.g. the local in-process encoder fell back): go straight to fallback.
+            if (fallback_.empty()) {
+                err = "vision sidecar is not configured (--vision-endpoint is empty)";
+                out_http_status = 400;
+                return false;
+            }
+            bool dummy_fb = false;
+            return attempt(fallback_, dummy_fb);
+        }
         bool can_failover = false;
         if (attempt(primary_, can_failover)) return true;
         if (can_failover && !fallback_.empty() && fallback_ != primary_) {
@@ -796,10 +917,15 @@ private:
     std::string primary_;
     std::string fallback_;
     int timeout_ms_ = 180000;
+    uint64_t hidden_dim_ = 5120u;
     std::atomic<uint64_t> failovers_{0};
     std::atomic<uint64_t> requests_{0};
     std::mutex cli_shm_mu_;
     std::unordered_set<std::string> cli_shm_files_;
+    std::mutex local_mu_;
+    LocalImageEncoderFn local_image_encoder_;
+    std::string local_label_;
+    std::atomic<bool> has_local_encoder_{false};
 };
 
 // RAII zero-copy /dev/shm mapper for worker ranks during CMD_PREFILL_SINGLE / CMD_PREFILL_SLICE
@@ -828,12 +954,12 @@ struct MmappedVlSpans {
     }
 
     void map_span(int32_t start_pos, int32_t n_tokens, uint64_t n_bytes,
-                  const uint8_t sha256[32], const char* shm_path) {
+                  const uint8_t sha256[32], const char* shm_path, uint64_t hidden_dim = 5120u) {
         if (!is_safe_vision_shm_path(shm_path)) {
             throw std::runtime_error(std::string("vl_shm: unsafe path rejected: ") + (shm_path ? shm_path : ""));
         }
-        const uint64_t expect_bytes = uint64_t(n_tokens) * 5120ull * 2ull;
-        if (n_tokens <= 0 || n_bytes != expect_bytes) {
+        const uint64_t expect_bytes = uint64_t(n_tokens) * hidden_dim * 2ull;
+        if (hidden_dim == 0 || n_tokens <= 0 || n_bytes != expect_bytes) {
             throw std::runtime_error("vl_shm: invalid n_tokens/n_bytes");
         }
         const int fd = ::open(shm_path, O_RDONLY | O_CLOEXEC);

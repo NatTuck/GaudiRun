@@ -4,6 +4,7 @@
 #include "g2m/direct_mme.hpp"
 #include "g2m/graph.hpp"
 #include "g2m/numeric.hpp"
+#include "nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,7 @@ struct GemmSpec {
     int bias_a = -1;
     int bias_b = -1;
     uint64_t B = 1;
+    bool ta = false;
 };
 
 static std::vector<GemmSpec> specs() {
@@ -520,24 +523,70 @@ static fs::path dump_dir() {
 static std::unique_ptr<Recipe> build_gemm(Device& dev, const GemmSpec& s, const std::string& key) {
     GraphBuilder g(dev);
     if (s.B > 1) {
-        const auto a = g.input("a", s.a, {s.B, s.M, s.K});
+        const auto a = s.ta ? g.input("a", s.a, {s.B, s.K, s.M}) : g.input("a", s.a, {s.B, s.M, s.K});
         const auto b = s.tb ? g.input("b", s.b, {s.B, s.N, s.K}) : g.input("b", s.b, {s.B, s.K, s.N});
         const auto c = g.input("c", s.out, {s.B, s.M, s.N});
         if (s.bias_a >= 0) g.fp8_bias(a, uint32_t(s.bias_a), 1.0);
         if (s.bias_b >= 0) g.fp8_bias(b, uint32_t(s.bias_b), 1.0);
-        g.batch_gemm(a, b, c, false, s.tb);
+        g.batch_gemm(a, b, c, s.ta, s.tb);
         return g.compile(key);
     }
-    const auto a = g.input("a", s.a, {s.M, s.K});
+    const auto a = s.ta ? g.input("a", s.a, {s.K, s.M}) : g.input("a", s.a, {s.M, s.K});
     const auto b = s.tb ? g.input("b", s.b, {s.N, s.K}) : g.input("b", s.b, {s.K, s.N});
     const auto c = g.input("c", s.out, {s.M, s.N});
     if (s.bias_a >= 0) g.fp8_bias(a, uint32_t(s.bias_a), 1.0);
     if (s.bias_b >= 0) g.fp8_bias(b, uint32_t(s.bias_b), 1.0);
-    g.gemm(a, b, c, false, s.tb);
+    g.gemm(a, b, c, s.ta, s.tb);
     return g.compile(key);
 }
 
-static int cmd_capture(const std::string& root, int module_id) {
+static DType parse_dtype_str(const std::string& s) {
+    if (s == "bf16" || s == "BF16") return DType::BF16;
+    if (s == "f32" || s == "F32") return DType::F32;
+    if (s == "f16" || s == "F16") return DType::F16;
+    if (s == "f8" || s == "F8" || s == "f8_143" || s == "F8_143") return DType::F8;
+    if (s == "f8_152" || s == "F8_152") return DType::F8_152;
+    throw std::runtime_error("unknown dtype in manifest: " + s);
+}
+
+static std::vector<GemmSpec> load_manifest_specs(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs) throw std::runtime_error("failed to open manifest: " + path);
+    nlohmann::json j;
+    ifs >> j;
+    const nlohmann::json& arr = j.is_object() && j.contains("specs") ? j.at("specs") : j;
+    if (!arr.is_array()) throw std::runtime_error("manifest must be a JSON array or {\"specs\": [...]}");
+    std::vector<GemmSpec> out;
+    out.reserve(arr.size());
+    for (size_t idx = 0; idx < arr.size(); ++idx) {
+        const auto& item = arr[idx];
+        try {
+            GemmSpec s{};
+            s.name = item.at("name").get<std::string>();
+            s.M = item.at("M").get<uint64_t>();
+            s.K = item.at("K").get<uint64_t>();
+            s.N = item.at("N").get<uint64_t>();
+            if (s.M == 0 || s.K == 0 || s.N == 0) {
+                throw std::runtime_error("M/K/N must all be > 0");
+            }
+            s.a = parse_dtype_str(item.value("a", "BF16"));
+            s.b = parse_dtype_str(item.value("b", "BF16"));
+            s.out = parse_dtype_str(item.value("out", "BF16"));
+            s.ta = item.value("ta", false);
+            s.tb = item.value("tb", false);
+            s.bias_a = item.value("bias_a", -1);
+            s.bias_b = item.value("bias_b", -1);
+            s.B = item.value("B", uint64_t(1));
+            if (s.B == 0) throw std::runtime_error("B must be > 0");
+            out.push_back(std::move(s));
+        } catch (const std::exception& e) {
+            throw std::runtime_error("manifest entry[" + std::to_string(idx) + "]: " + e.what());
+        }
+    }
+    return out;
+}
+
+static int cmd_capture(const std::string& root, int module_id, const std::string& manifest_path = {}) {
     setenv("ENABLE_EXPERIMENTAL_FLAGS", "true", 1);
     setenv("PRINT_MME_DESCRIPTORS", "1", 1);
     set_recipe_cache_dir("");
@@ -546,9 +595,10 @@ static int cmd_capture(const std::string& root, int module_id) {
     const bool only_missing = (std::getenv("G2M_CAPTURE_ONLY_MISSING") != nullptr);
     const char* filter_env = std::getenv("G2M_CAPTURE_FILTER");
     const std::string filter = (filter_env && *filter_env) ? std::string(filter_env) : std::string();
+    const auto spec_list = manifest_path.empty() ? specs() : load_manifest_specs(manifest_path);
     Device dev(module_id);
     const fs::path dd = dump_dir();
-    for (const auto& s : specs()) {
+    for (const auto& s : spec_list) {
         if (!filter.empty() && s.name.find(filter) == std::string::npos) continue;
         const fs::path dir = fs::path(root) / s.name / "mme_debug";
         if (only_missing && fs::exists(dir) && !fs::is_empty(dir)) continue;
@@ -1314,15 +1364,29 @@ int main(int argc, char** argv) {
         }
     }
     if (argc < 3) {
-        std::fprintf(stderr, "Usage:\n  %s capture <out_dir> [module_id]\n  %s gemmtest <desc_dir> <name> [module_id]\n  %s sramtest <desc_dir> <tpc_dir> [module_id]\n  %s woa_strided_test <desc_dir> [module_id]\n  %s fp8probe [module_id]\n",
+        std::fprintf(stderr, "Usage:\n  %s capture <out_dir> [module_id] [--manifest <json>]\n  %s gemmtest <desc_dir> <name> [module_id]\n  %s sramtest <desc_dir> <tpc_dir> [module_id]\n  %s woa_strided_test <desc_dir> [module_id]\n  %s fp8probe [module_id]\n",
                      argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     const std::string cmd = argv[1];
     try {
         if (cmd == "capture") {
-            const int mid = argc >= 4 ? std::atoi(argv[3]) : -1;
-            return cmd_capture(argv[2], mid);
+            int mid = -1;
+            std::string manifest;
+            for (int i = 3; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (a == "--manifest" && i + 1 < argc) {
+                    manifest = argv[++i];
+                } else if (a.rfind("--manifest=", 0) == 0) {
+                    manifest = a.substr(11);
+                } else if (!a.empty() && a[0] == '-') {
+                    std::fprintf(stderr, "ERROR: unknown flag for capture: %s\n", a.c_str());
+                    return 2;
+                } else {
+                    mid = std::atoi(a.c_str());
+                }
+            }
+            return cmd_capture(argv[2], mid, manifest);
         }
         if (cmd == "gemmtest" && argc >= 4) {
             const int mid = argc >= 5 ? std::atoi(argv[4]) : -1;

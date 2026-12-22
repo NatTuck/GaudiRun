@@ -3,6 +3,7 @@
 // Requires SCAL_CFG_FILE_PATH / SCAL_CONFIG_FILE_PATH pointing to tools/scal-g2m.json BEFORE Device construction.
 #pragma once
 
+#include "g2m/direct_plan_cache.hpp"
 #include "g2m/runtime.hpp"
 #include "g2m/sync_audit.hpp"
 
@@ -17,10 +18,50 @@
 
 namespace g2m {
 
+// Gaudi2 MME native systolic array geometries (per MME core; 2 MME cores per card).
+enum class MmeGeometry : uint8_t {
+    Auto = 0,    // Optimal analytical selection from (M, N, K, batch, dtype)
+    G_4w1h = 1,  // 128 x 512 per core (128 x 1024 dual-MME) — LLM decode / small M
+    G_2w2h = 2,  // 256 x 256 per core (256 x 512 / 512 x 256 dual-MME) — balanced
+    G_1w4h = 3,  // 512 x 128 per core (1024 x 128 dual-MME) — tall M / narrow N
+};
+const char* mme_geometry_name(MmeGeometry g) noexcept;
+
+// ICD-V2-1 native MME descriptor synthesis parameters (zero SynapseAI dependency;
+// synthesized descriptors use base_addr = 0 and per-descriptor relative byte offsets).
+//
+//   trans_a == false: C[b, M, N] = A[b, M, K]  @ B[b, ...]      (A row-major [batch, M, K])
+//   trans_a == true : C[b, M, N] = A[b, K, M]^T @ B[b, ...]     (A row-major [batch, K, M])
+//   trans_b == false: B is row-major [batch, K, N]
+//   trans_b == true : B is row-major [batch, N, K] (C = A @ B^T)
+// When accumulate == true the hardware performs AXI RMW C += A @ B (BF16/F16/F32/F8_152 output only).
+struct GemmParams {
+    uint32_t M = 0, N = 0, K = 0;
+    DType dtype_in = DType::BF16;   // BF16, F16, F8 (E4M3 / FP8_143), F8_152 (E5M2)
+    DType dtype_out = DType::BF16;  // BF16, F16, F32, F8, F8_152
+    bool trans_a = false;
+    bool trans_b = false;
+    bool relu = false;
+    bool accumulate = false;
+    uint32_t batch = 1;
+    int64_t stride_a = -1, stride_b = -1, stride_c = -1;  // elements; <0 contiguous, 0 broadcast (A/B only)
+    uint32_t lda = 0, ldb = 0, ldc = 0;                   // elements; 0 = contiguous
+    MmeGeometry geometry = MmeGeometry::Auto;
+    uint8_t fp8_bias_a = 7, fp8_bias_b = 7, fp8_bias_out = 7;
+    // Emit only engine-0 descriptors (engine_mask = 1u), all work scheduled on
+    // engine 0 — required for DirectPlan::add_mme_pair (odd/even batch pairs).
+    bool single_engine0 = false;
+    std::string name;
+};
+
 struct MmeDesc {
     uint32_t act = 0;
     uint32_t engine = 0;  // 0: DCORE0_MME_0, 1: DCORE2_MME_0
     std::array<uint32_t, 182> words{};
+    // Per-descriptor relative byte offsets from the caller-supplied base addresses.
+    // Synthesized templates build every descriptor with base_addr = 0 and record the
+    // batch/K/tile strip deltas here; dump-loaded / hand-built templates keep these 0.
+    uint64_t off_a = 0, off_b = 0, off_c0 = 0, off_c1 = 0;
     bool signals() const { return ((words[(0x148 - 8) / 4] >> 6) & 1u) != 0; }
 };
 
@@ -41,6 +82,16 @@ struct MmeTemplate {
     //   - make_fp8_w2_4w1h:         A[M,K] @ B[K,N] -> C[M,N] (trans_b=false, K%2==0, N%1024==0 or N<=1024*10).
     static MmeTemplate make_fp8_balanced_w13_tb(uint32_t M, uint32_t K, uint32_t N_half);
     static MmeTemplate make_fp8_w2_4w1h(uint32_t M, uint32_t K, uint32_t N);
+    // ICD-V2-1 native MME descriptor synthesizer (Apache-2.0, derived from GaudiRT src/mme_desc.cpp):
+    // Pure-host Gaudi2 GEMM / 3D Batched GEMM descriptor synthesis supporting trans_a/trans_b,
+    // BF16/F16/FP8_143/FP8_152 inputs, BF16/F16/F32/FP8 outputs, AXI RMW accumulate, strided
+    // output (ldc), analytic geometry selection (4w1h/2w2h/1w4h), and per-descriptor relative
+    // byte offsets (off_a/off_b/off_c0/off_c1) with 128B alignment invariants.
+    static MmeTemplate synthesize(const GemmParams& params);
+    // Analytic geometry selector (resolves MmeGeometry::Auto; explicit choices pass through).
+    static MmeGeometry select_geometry(const GemmParams& params);
+    // Exact number of hardware MME activations emitted by synthesize(params).
+    static size_t count_activations(const GemmParams& params);
     MmeTemplate with_cout_row_stride_mult(uint32_t mult) const;
     // Returns true iff this template has an engine-1 descriptor OOB-masked as idle (e.g., Synapse N=256 QK).
     bool has_idle_engine1() const;
@@ -113,6 +164,8 @@ public:
                                       bool has_wait, uint32_t wait_target, uint32_t fence_id,
                                       uint32_t sig_sob_abs);
     void upload();
+    // Return zero-copy PCIe DevVA transfer descriptor for staged dyn MME code (false if code_used == 0).
+    bool get_upload_xfer(uint64_t& src_dev_va, uint64_t& dst_dev_va, uint32_t& bytes) const;
 
     uint32_t stage_credits(uint32_t stage_idx) const;
     size_t last_code_bytes() const;
@@ -176,6 +229,10 @@ public:
     const void* pdma_rx_data() const;
     bool chain_enabled() const;
     uint64_t code_pool_used_bytes() const;
+    std::shared_ptr<DirectCodePoolAllocator> code_pool_allocator() const;
+    CodePoolStats code_pool_stats() const;
+    uint64_t code_pool_evictions() const;
+    void set_code_pool_watermarks(CodePoolWatermarks wm);
 
     // Tier-2 SM2 <-> SM3 LongSO hardware bridge to libhcl.so (requires scal-g2m.json SM3 pools).
     bool hcl_bridge_enabled() const;
@@ -184,6 +241,9 @@ public:
 
     // Load .text from a tpc-clang ELF .o file into SCAL hbm_binary (cached).
     uint64_t load_tpc_elf(const std::string& obj_path);
+    // Upload raw Gaudi2 TPC .text machine code bytes into SCAL hbm_binary (cached, thread-safe).
+    uint64_t load_tpc_binary(const std::string& cache_key, std::span<const uint8_t> text_bytes,
+                             const std::string& debug_name = "");
 
     void copy_sync(uint64_t src, uint64_t dst, uint64_t bytes) const;
     void download_sync(uint64_t src_dev_addr, void* dst_host, size_t bytes);
@@ -200,6 +260,13 @@ public:
     void pdma_d2h_devva_scatter_sync(std::span<const PdmaDevVaXfer> xfers);
     // Non-blocking D2H zero-copy PDMA scatter (<=512 xfers); caller collects with wait_host_credits(credits).
     uint32_t submit_pdma_d2h_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
+    // Non-blocking H2D zero-copy PDMA scatter (<=512 xfers); caller collects with wait_host_credits(credits).
+    uint32_t submit_pdma_h2d_devva_scatter(std::span<const PdmaDevVaXfer> xfers);
+    // Single-roundtrip combined PDMA TX: copies host_xfers + any dirty ECB shadows from dirty_plans
+    // into pdma_host, appends zero-copy devva_xfers (split <=4 MiB), submits ONE batch, waits once.
+    void pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> host_xfers,
+                                          std::span<const PdmaDevVaXfer> devva_xfers,
+                                          std::span<DirectPlan* const> dirty_plans = {});
 
     // Phase P9-1 Zero-Bounce Hardware Chaining primitives (PDMA_H2D -> fence63, async commit -> fence63, chain -> PDMA_RX):
     void submit_pdma_h2d_scatter_fence63(std::span<const PdmaH2D> xfers);
@@ -348,6 +415,9 @@ public:
     size_t stage_count() const;
     void set_mme_chunk_limit(uint32_t n);
     void end_mme_stage();
+    void set_tpc_merge(bool enable);
+    void set_tpc_lean(bool enable);
+    void set_mme_merge(bool enable);
     void set_opt_id(int id);
     void set_opt_mask(uint64_t mask);
     void add_dyn_mme(const DirectDynMmeSet* dyn_set, uint32_t dyn_stage_idx, int wait_sob = -1, int sig_sob = -1,
@@ -360,6 +430,10 @@ public:
 
     void prepare();
     g2m::SyncAuditReport audit_sync_manager(uint64_t opt_mask = ~uint64_t(0)) const;
+    uint64_t code_bytes() const noexcept;
+    void pin_inflight() noexcept;
+    void unpin_inflight() noexcept;
+    bool is_inflight() const noexcept;
     void patch_addr(int tag, uint64_t addr);
     void patch_addr_delta(int tag, int64_t delta);
     void patch_srf(int tag, uint32_t val);
@@ -377,5 +451,9 @@ struct DirectWave {
     DirectPlan* b = nullptr;
     std::vector<uint16_t> order;
 };
+
+// Relocatable TPC object directory resolver (works identically from source build/,
+// Docker /opt/gaudirun/bin -> /opt/gaudirun/tpc, and extracted release tarballs).
+std::string resolve_tpc_obj_dir(const std::string& explicit_dir, const char* probe_obj_name = nullptr);
 
 }  // namespace g2m

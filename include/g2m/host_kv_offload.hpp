@@ -88,7 +88,7 @@ public:
     HostKvOffloadStore(const HostKvOffloadStore&) = delete;
     HostKvOffloadStore& operator=(const HostKvOffloadStore&) = delete;
 
-    void init(const Device& dev, DirectRuntime& rt, const Dsv41KvCache& kv);
+    void init(const Device& dev, DirectRuntime& rt, const CompressedKvCache& kv);
     bool enabled() const { return enabled_; }
     bool zero_copy_pdma_enabled() const { return stage_dev_va_ != 0ull; }
     bool zero_copy_cidx_enabled() const { return cidx_stage_dev_va_ != 0ull; }
@@ -96,12 +96,15 @@ public:
     size_t prealloc_planned_bytes() const { return prealloc_planned_bytes_; }
     uint64_t host_private_bytes() const { return host_private_bytes_; }
     uint64_t host_private_budget_bytes() const { return host_private_budget_bytes_; }
+    void set_private_budget_bytes(uint64_t budget_bytes) noexcept {
+        host_private_budget_bytes_ = budget_bytes;
+    }
     size_t active_host_slabs() const { return slab_arena_.active_slabs(); }
     size_t mapped_host_slabs() const { return slab_arena_.mapped_slabs(); }
     int worker_thread_count() const;
 
-    void reset(Dsv41KvCache* kv = nullptr);
-    void reset_slot(int slot, Dsv41KvCache* kv = nullptr);
+    void reset(CompressedKvCache* kv = nullptr);
+    void reset_slot(int slot, CompressedKvCache* kv = nullptr);
     // Phase 4A W4: Truncate valid_len & invalidate HBM row mappings >= valid_tokens (for ResumeParked rewind).
     void truncate_slot_valid_len(int slot, int valid_tokens);
 
@@ -115,40 +118,40 @@ public:
 
     // Phase 4A W2/W3: Three-region HBM residency state machine (Decode / Solo / PrefillStage).
     // Returns true iff `slot` is now resident in `target` (may fall back to Decode if elastic tail borrow is full).
-    bool ensure_slot_region(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+    bool ensure_slot_region(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                             int slot, KvHbmRegion target, int total_tokens_hint = 0, int active_slots = 1);
     KvHbmRegion slot_region(int slot) const;
     int stage_owner_slot() const { return stage_owner_slot_; }
     int solo_owner_slot() const { return solo_owner_slot_; }
     bool identity_resident(int src, int slot) const;
     // True when `slot` can execute linearly in SoloRegion through `end_pos` (0 wrap, 0 per-layer remap).
-    bool solo_identity_resident_for(const Dsv41KvCache& kv, int slot, int end_pos) const;
+    bool solo_identity_resident_for(const CompressedKvCache& kv, int slot, int end_pos) const;
 
     // Mirror newly committed compact MXFP4 rows [logical_start .. logical_start + count) from HBM ring -> Host RAM.
-    void ingest_contiguous(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    void ingest_contiguous(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                            int src, int slot, int logical_start, int count);
 
     // Returns true iff `submit_ingest_stage_async` can execute purely asynchronously via PCIe-mapped host VAs
     // without falling back to synchronous `ingest_contiguous` (which waits on `s.host_sob`).
-    bool can_ingest_stage_async(DirectRuntime& rt, const Dsv41KvCache& kv,
+    bool can_ingest_stage_async(DirectRuntime& rt, const CompressedKvCache& kv,
                                 int src, int slot, int logical_start, int count);
 
     // Phase 4A W2/W3: Race-free async zero-copy D2H ingest directly from PrefillStage -> PCIe-mapped private chunks.
     // Returns host_sob credit count to drain via rt.wait_host_credits(...) (0 if synchronous fallback was used).
-    uint32_t submit_ingest_stage_async(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    uint32_t submit_ingest_stage_async(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                        int src, int slot, int logical_start, int count);
 
     // Phase 4B W1.2 (#2B): Coalesced single-shot async zero-copy D2H ingest for all 4 KV sources (s=0..3)
     // of C1 deferred commit. Returns host_sob credit count to drain via wait_host_credits(...) (0 if sync fallback).
-    uint32_t submit_ingest_solo_async_all4(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    uint32_t submit_ingest_solo_async_all4(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                            int slot, int start_pos, int committed);
 
     // Mirror discrete newly committed positions (decode_step / dspark_commit) from HBM ring -> Host RAM.
-    void ingest_positions(DirectRuntime& rt, const Dsv41KvCache& kv,
+    void ingest_positions(DirectRuntime& rt, const CompressedKvCache& kv,
                           int src, int slot, const int32_t* pos_arr, int count, int ratio);
 
     // Post-9C L5: Mirror explicit logical rows written at physical (lrow % hbm_cap) -> Host RAM (for C1 tree verify).
-    void ingest_logical_rows(DirectRuntime& rt, const Dsv41KvCache& kv,
+    void ingest_logical_rows(DirectRuntime& rt, const CompressedKvCache& kv,
                              int src, int slot, const int* lrows, int n_rows);
 
     // Post-9C L5: Hazard-free Host-RAM row relocation for C1 tree commit under host_offload=1 (0 PCIe, <1 us).
@@ -160,49 +163,56 @@ public:
 
     // Ensure all top-512 selected logical rows in sc_.c_idxs [512, T] are resident in HBM hot-row cache,
     // fetch any misses from Host RAM via coalesced H2D DMA, and rewrite c_idxs with physical HBM row IDs.
-    void sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    void sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                int layer_id = -1);
 
     // Non-throwing variant for large prefill batches (e.g. T=2048 SP4): caches logical c_idxs in Host RAM,
     // returns false WITHOUT mutating HBM cache tables if unique rows exceed hbm_cap (caller then invokes
     // remap_cached_subrange per attention sub-plan!).
-    bool try_sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    bool try_sync_and_remap_c_idxs(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                    int src, const int* tok_slots, int T, uint64_t c_idxs_dev_addr,
                                    int layer_id = -1);
 
     // Remap and fetch misses for tokens [tok_start .. tok_start + tok_count) from the cached logical c_idxs
     // populated by try_sync_and_remap_c_idxs, uploading physical IDs to c_idxs_dev_addr + tok_start * 512 * 4.
-    void remap_cached_subrange(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    void remap_cached_subrange(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                int src, int kv_slot, int tok_start, int tok_count, uint64_t c_idxs_dev_addr,
                                int layer_id = -1);
-    bool try_remap_cached_subrange(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    bool try_remap_cached_subrange(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                                    int src, int kv_slot, int tok_start, int tok_count, uint64_t c_idxs_dev_addr,
                                    int layer_id = -1, bool throw_on_overflow = false);
 
     // Ensure logical rows [0 .. count-1] are linearly resident at physical [0 .. count-1] (for non-sparse clen <= 512).
-    void ensure_linear_prefix(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    void ensure_linear_prefix(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                               int src, int slot, int count);
 
     // Copy, snapshot, restore, and long-context bench seeding in Host RAM.
-    void copy_slot(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+    void copy_slot(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                    int src_slot, int dst_slot, int seq_len);
     void snapshot_slot(int slot, int prefix_len, std::vector<uint8_t>& out) const;
-    void restore_slot(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+    void restore_slot(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                       int slot, int prefix_len, const uint8_t* data, size_t bytes);
     // Block-level Radix prefix cache helpers (zero PCIe D2H/H2D for host-offloaded cmp_kv!).
     void read_rows(int s, int slot, int row_start, int row_count, uint8_t* dst_data, uint8_t* dst_sc) const;
     void write_rows(int s, int slot, int row_start, int row_count, const uint8_t* src_data, const uint8_t* src_sc);
-    void finish_restore(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv, int slot, int prefix_len);
-    void seed_long_ctx(DirectRuntime& rt, const Stream& st, Dsv41KvCache& kv,
+    void finish_restore(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv, int slot, int prefix_len);
+    void seed_long_ctx(DirectRuntime& rt, const Stream& st, CompressedKvCache& kv,
                        int slot, int prefix_len, int target_pos);
 
     HostKvStats stats() const { return stats_; }
     HostKvStatsV2 stats_v2() const { return stats_v2_; }
     void record_stage_upgrade() { ++stats_v2_.stage_upgrades; }
     void reset_stats() { stats_ = {}; stats_v2_ = {}; }
+    static constexpr size_t kIdxTopK = 512u;
+
     std::span<const int32_t> last_logical_cidxs() const {
         return {last_cidx_logical_ptr_, last_cidx_logical_elems_};
+    }
+    bool has_cached_logical_cidxs(int T) const noexcept {
+        return last_cidx_logical_ptr_ != nullptr &&
+               T > 0 &&
+               last_cidx_logical_elems_ >= size_t(T) * kIdxTopK;
     }
     // Restore the cached logical c_idxs [T, 512] back to HBM using zero-copy cidx_stage_dev_va_ (0 SCAL host_pool alloc).
     void restore_last_logical_cidxs(DirectRuntime& rt, uint64_t c_idxs_dev_addr, int T) const;
@@ -212,12 +222,12 @@ private:
         KvHbmRegion region = KvHbmRegion::Decode;
     };
 
-    bool remap_range_impl(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    bool remap_range_impl(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                           int src, const int* tok_slots, int tok_start, int tok_count,
                           uint64_t c_idxs_dev_addr, bool throw_on_overflow, int layer_id);
     void release_stage_buffers();
-    void reset_slot_to_decode_empty(int slot, Dsv41KvCache* kv, bool keep_host_storage = false);
-    void upload_linear_rows(DirectRuntime& rt, const Stream& st, const Dsv41KvCache& kv,
+    void reset_slot_to_decode_empty(int slot, CompressedKvCache* kv, bool keep_host_storage = false);
+    void upload_linear_rows(DirectRuntime& rt, const Stream& st, const CompressedKvCache& kv,
                             int src, int slot, int count);
     void free_table_host(SlotTable& tbl);
     uint64_t map_pcie_tracked(DirectRuntime& rt, void* ptr, size_t bytes);

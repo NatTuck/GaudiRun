@@ -105,6 +105,41 @@ struct KvGeometry {
     }
 };
 
+// ICD-V2-3: Model-agnostic paged KV pool geometry configuration (zero SynapseAI dependency).
+struct PagedKvPoolConfig {
+    uint64_t frame_bytes = KvGeometry::kFrameB;
+    uint32_t page_tokens = KvGeometry::kPageRows;
+    uint32_t max_single_bank_frames = KvGeometry::kMaxSingleBankFrames;  // 0 = unbounded / multi-slice
+    uint32_t num_srcs = KvGeometry::kNumSrcs;
+    std::array<uint32_t, 16> ratio_per_src = {2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t max_pages_per_slot = KvGeometry::kMaxPages;
+
+    static constexpr PagedKvPoolConfig compressed_default() noexcept {
+        return PagedKvPoolConfig{};
+    }
+
+    static constexpr PagedKvPoolConfig block_256(uint32_t num_layers,
+                                                 uint64_t bytes_per_token_per_layer,
+                                                 uint32_t max_seq_len) noexcept {
+        PagedKvPoolConfig c{};
+        c.page_tokens = 256u;
+        c.frame_bytes = 256ull * bytes_per_token_per_layer * uint64_t(num_layers);
+        c.max_single_bank_frames = 0u;
+        c.num_srcs = num_layers;
+        for (auto& r : c.ratio_per_src) r = 1u;
+        c.max_pages_per_slot = (max_seq_len + 255u) / 256u;
+        return c;
+    }
+
+    static constexpr PagedKvPoolConfig block_256(uint32_t num_layers,
+                                                 uint32_t head_dim,
+                                                 uint32_t index_head_dim,
+                                                 uint32_t max_seq_len) noexcept {
+        const uint64_t bpt = uint64_t(head_dim) * 2ull + uint64_t(head_dim) * 2ull + uint64_t(index_head_dim) * 2ull;
+        return block_256(num_layers, bpt, max_seq_len);
+    }
+};
+
 enum class FrameKind : uint8_t {
     Free = 0,
     IdxPage = 1,
@@ -189,6 +224,7 @@ public:
     void init(int n_phys_slots, int num_frames, uint64_t pool_base_addr = 0ull, bool enforce_single_bank = true);
     void reset();
 
+    static constexpr PagedKvPoolConfig config() noexcept { return PagedKvPoolConfig::compressed_default(); }
     bool initialized() const noexcept { return num_frames_ > 0 && n_phys_slots_ > 0; }
     int n_phys_slots() const noexcept { return n_phys_slots_; }
     int num_frames() const noexcept { return num_frames_; }
@@ -232,6 +268,9 @@ public:
     int admission_free_pages() const noexcept;
     // Unmapped reserved idx_k pages across all slots (optionally excluding `exclude_slot`).
     int unmapped_reserved_pages(int exclude_slot = -1) const noexcept;
+    // Exact increase in `admission_free_pages()` if `slot` were released right now
+    // (accounts for both unmapped reservation and exclusive refcnt==1 vs shared CoW refcnt>1 frames).
+    int freed_admission_pages_on_release(int slot) const noexcept;
 
     // Fault in lowest-bit physical frames for (src, slot) covering logical rows [0 .. rows_hi).
     // Returns true on success; appends any newly allocated physical frame IDs to `out_new_frames`
@@ -414,6 +453,86 @@ private:
     uint64_t solo_cooldown_denials_ = 0;
     uint64_t cow_shares_ = 0;
     uint64_t cow_splits_ = 0;
+};
+
+// Pure-CPU dynamic contiguous block-extent allocator (zero SynapseAI dependency).
+// Manages [0 .. total_blocks) fixed-size `page_tokens` frames shared across `num_slots` sequences
+// with best-fit placement, in-place right expansion, and mathematically overlap-free zero-scratch
+// compaction up to 100% pool utilization.
+class PagedKvBlockPool {
+public:
+    struct BlockMove {
+        uint32_t slot = 0;
+        uint32_t old_start_block = 0;
+        uint32_t new_start_block = 0;
+        uint32_t num_blocks = 0;
+    };
+
+    struct SlotExtent {
+        uint32_t start_block = 0;
+        uint32_t num_blocks = 0;
+        uint32_t reserved_blocks = 0;
+    };
+
+    struct GrowPlan {
+        bool ok = false;
+        bool moved = false;
+        bool in_place = false;
+        uint32_t old_start = 0;
+        uint32_t old_blocks = 0;
+        uint32_t new_start = 0;
+        uint32_t new_blocks = 0;
+        std::vector<BlockMove> compact_moves;
+    };
+
+    PagedKvBlockPool() = default;
+
+    void init(const PagedKvPoolConfig& cfg, uint32_t num_slots, uint32_t total_blocks, uint64_t pool_base_addr = 0ull);
+    void reset();
+
+    bool initialized() const noexcept { return total_blocks_ > 0u && num_slots_ > 0u && cfg_.page_tokens > 0u; }
+    const PagedKvPoolConfig& config() const noexcept { return cfg_; }
+    uint32_t num_slots() const noexcept { return num_slots_; }
+    uint32_t total_blocks() const noexcept { return total_blocks_; }
+    uint32_t used_blocks() const noexcept { return used_blocks_; }
+    uint32_t free_blocks() const noexcept { return free_blocks_; }
+    uint32_t reserved_blocks() const noexcept { return reserved_blocks_; }
+    uint32_t admission_free_blocks() const noexcept;
+    uint64_t pool_base_addr() const noexcept { return pool_base_addr_; }
+    uint64_t pool_bytes() const noexcept { return uint64_t(total_blocks_) * cfg_.frame_bytes; }
+
+    SlotExtent slot_extent(uint32_t slot) const noexcept;
+    uint32_t slot_capacity_tokens(uint32_t slot) const noexcept;
+    uint64_t slot_base_addr(uint32_t slot) const noexcept;
+    uint32_t blocks_for_tokens(uint32_t tokens) const noexcept;
+
+    bool plan_ensure_slot(uint32_t slot, uint32_t min_tokens, uint32_t granularity_blocks, GrowPlan& out_plan) const;
+    void commit_grow(uint32_t slot, const GrowPlan& plan);
+    void release_slot(uint32_t slot);
+
+    bool can_reserve(uint32_t slot, uint32_t total_tokens) const noexcept;
+    bool reserve_slot(uint32_t slot, uint32_t total_tokens) noexcept;
+    void release_reservation(uint32_t slot) noexcept;
+
+    bool check_invariants() const noexcept;
+
+private:
+    struct FreeExtent {
+        uint32_t start = 0;
+        uint32_t len = 0;
+    };
+
+    void rebuild_free_list() noexcept;
+
+    PagedKvPoolConfig cfg_{};
+    uint32_t num_slots_ = 0u;
+    uint32_t total_blocks_ = 0u;
+    uint64_t pool_base_addr_ = 0ull;
+    std::vector<SlotExtent> slots_;
+    std::vector<FreeExtent> free_list_;
+    uint32_t used_blocks_ = 0u;
+    uint32_t free_blocks_ = 0u;
+    uint32_t reserved_blocks_ = 0u;
 };
 
 }  // namespace g2m

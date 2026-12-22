@@ -39,9 +39,11 @@ struct GuidedMaskStats {
 class GuidedVocabIndex {
 public:
     GuidedVocabIndex() = default;
-    explicit GuidedVocabIndex(const Tokenizer& tok) { build(tok); }
+    explicit GuidedVocabIndex(const Tokenizer& tok, int32_t eot_override = -1, int32_t think_end_override = -1) {
+        build(tok, eot_override, think_end_override);
+    }
 
-    void build(const Tokenizer& tok);
+    void build(const Tokenizer& tok, int32_t eot_override = -1, int32_t think_end_override = -1);
     // Test helper: construct directly from explicit token byte strings & special IDs.
     void build_from_vocab(const std::vector<std::string>& token_bytes,
                           const std::vector<uint8_t>& is_special,

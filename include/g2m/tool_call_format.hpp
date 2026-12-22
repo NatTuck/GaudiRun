@@ -21,6 +21,16 @@ inline constexpr std::string_view kInvokeClose = "</｜DSML｜ invoke>";
 inline constexpr std::string_view kParamPrefix = "<｜DSML｜ parameter";
 inline constexpr std::string_view kParamClose = "</｜DSML｜ parameter>";
 
+// Back off split point so we never slice in the middle of a UTF-8 multi-byte character.
+inline size_t utf8_safe_prefix_len(std::string_view s, size_t max_len) {
+    if (max_len >= s.size()) return s.size();
+    size_t n = max_len;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    return n;
+}
+
 inline std::pair<std::string, std::string> split_tool_name(const std::string& raw_name,
                                                            const std::string& explicit_ns = {}) {
     const size_t pos = raw_name.find("::");
@@ -40,7 +50,9 @@ inline std::string tool_name_for_encoding(const ojson& fn_obj, const std::string
             ns = nsv["name"].get<std::string>();
         }
     }
-    const std::string raw = fn_obj.value("name", std::string{});
+    const std::string raw = (fn_obj.contains("name") && fn_obj["name"].is_string())
+                                ? fn_obj["name"].get<std::string>()
+                                : std::string{};
     auto [final_ns, bare] = split_tool_name(raw, ns);
     return final_ns.empty() ? bare : (final_ns + "::" + bare);
 }

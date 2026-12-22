@@ -15,7 +15,7 @@
 //   * tools/tpc_sim_check.cpp       : libtpcsim_shared.so (canary + OOB checked). libtpcsim 1.24.1 cannot execute the
 //                                     FP8/MXFP4 convert ops (11 of the 18 kernels abort inside the simulator) nor
 //                                     udiv_4step, so the sim backend runs the 7 sim-clean kernels and udiv-free v1 checks.
-//   * tools/test_kv_abi_v2_device.cpp: real Gaudi2 (single Gaudi2 module, guard-band checked), all 18 kernels, v1 golden
+//   * tools/test_kv_abi_v2_device.cpp: real Gaudi2 (one module of g2m_4a, guard-band checked), all 18 kernels, v1 golden
 //                                     ELFs on every legacy configuration.
 #pragma once
 

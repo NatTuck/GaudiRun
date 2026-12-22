@@ -1,4 +1,5 @@
 #include "g2m/prefix_radix_cache.hpp"
+#include "g2m/unified_prefix_cache.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -469,6 +470,8 @@ bool is_pid_alive_with_start_time(int32_t pid, uint64_t expected_start_time) noe
 // PrefixShmPool
 // ============================================================================
 
+PrefixShmPool::PrefixShmPool() = default;
+
 PrefixShmPool::~PrefixShmPool() {
     detach();
 }
@@ -483,7 +486,8 @@ PrefixShmPool::Config PrefixShmPool::plan_pool(const PrefixKvLayout& layout,
                                                uint64_t requested_budget_bytes,
                                                bool shm_share,
                                                const std::string& shm_name,
-                                               uint64_t& effective_budget_bytes) {
+                                               uint64_t& effective_budget_bytes,
+                                               uint64_t shm_avail_override) {
     Config cfg{};
     cfg.shm_name = shm_name;
     cfg.shm_share = shm_share;
@@ -493,10 +497,11 @@ PrefixShmPool::Config PrefixShmPool::plan_pool(const PrefixKvLayout& layout,
     effective_budget_bytes = requested_budget_bytes;
     if (requested_budget_bytes == 0) return cfg;
 
+    uint64_t safe_cap = std::numeric_limits<uint64_t>::max();
     if (shm_share) {
-        const uint64_t avail = query_shm_avail_bytes();
+        const uint64_t avail = (shm_avail_override > 0) ? shm_avail_override : query_shm_avail_bytes();
         if (avail > 0) {
-            const uint64_t safe_cap = avail / 3ull;
+            safe_cap = avail / 3ull;
             if (effective_budget_bytes > safe_cap) {
                 effective_budget_bytes = safe_cap;
             }
@@ -509,25 +514,67 @@ PrefixShmPool::Config PrefixShmPool::plan_pool(const PrefixKvLayout& layout,
         return cfg;
     }
 
-    cfg.block_stride = align4k(layout.block_bytes);
+    cfg.block_stride = align4k(std::max<uint64_t>(1ull, layout.block_bytes));
     cfg.ckpt_stride = align4k(layout.max_ckpt_bytes + uint64_t(kPrefixPeerMaxBlockSlots) * sizeof(uint32_t));
+    auto compute_offsets = [&](uint32_t nb, uint32_t nc, Config& out) -> uint64_t {
+        out.max_blocks = nb;
+        out.max_ckpts = nc;
+        if (shm_share) {
+            out.block_meta_off = 4096ull;
+            out.ckpt_meta_off = align4k(out.block_meta_off + uint64_t(nb) * sizeof(PeerBlockMeta));
+            out.block_data_off = align4k(out.ckpt_meta_off + uint64_t(nc) * sizeof(PeerCkptMeta));
+            out.ckpt_data_off = out.block_data_off + uint64_t(nb) * out.block_stride;
+            out.total_bytes = out.ckpt_data_off + uint64_t(nc) * out.ckpt_stride;
+        } else {
+            out.block_meta_off = 0;
+            out.ckpt_meta_off = 0;
+            out.block_data_off = 0;
+            out.ckpt_data_off = uint64_t(nb) * out.block_stride;
+            out.total_bytes = out.ckpt_data_off + uint64_t(nc) * out.ckpt_stride;
+        }
+        return out.total_bytes;
+    };
+
     const uint64_t raw_blocks = effective_budget_bytes / std::max<uint64_t>(1ull, layout.block_bytes);
-    cfg.max_blocks = uint32_t(std::clamp<uint64_t>(raw_blocks + 32ull, 64ull, 524288ull));
+    uint32_t nb = uint32_t(std::clamp<uint64_t>(raw_blocks + 32ull, 64ull, 524288ull));
     const uint64_t raw_ckpts = effective_budget_bytes / (1024ull << 10);
-    cfg.max_ckpts = uint32_t(std::clamp<uint64_t>(raw_ckpts, 32ull, 8192ull));
-    if (shm_share) {
-        cfg.block_meta_off = 4096ull;
-        cfg.ckpt_meta_off = align4k(cfg.block_meta_off + uint64_t(cfg.max_blocks) * sizeof(PeerBlockMeta));
-        cfg.block_data_off = align4k(cfg.ckpt_meta_off + uint64_t(cfg.max_ckpts) * sizeof(PeerCkptMeta));
-        cfg.ckpt_data_off = cfg.block_data_off + uint64_t(cfg.max_blocks) * cfg.block_stride;
-        cfg.total_bytes = cfg.ckpt_data_off + uint64_t(cfg.max_ckpts) * cfg.ckpt_stride;
-    } else {
-        cfg.block_meta_off = 0;
-        cfg.ckpt_meta_off = 0;
-        cfg.block_data_off = 0;
-        cfg.ckpt_data_off = uint64_t(cfg.max_blocks) * cfg.block_stride;
-        cfg.total_bytes = cfg.ckpt_data_off + uint64_t(cfg.max_ckpts) * cfg.ckpt_stride;
+    uint32_t nc = uint32_t(std::clamp<uint64_t>(raw_ckpts, 32ull, 8192ull));
+
+    // Strictly enforce cfg.total_bytes <= safe_cap on /dev/shm so tight containers (e.g. 64 MiB /dev/shm)
+    // never over-allocate sparse tmpfs and trigger SIGBUS on write.
+    if (shm_share && safe_cap < std::numeric_limits<uint64_t>::max() &&
+        compute_offsets(nb, nc, cfg) > safe_cap) {
+        if (compute_offsets(1u, 1u, cfg) > safe_cap) {
+            effective_budget_bytes = 0;
+            cfg.max_blocks = 0;
+            cfg.max_ckpts = 0;
+            cfg.total_bytes = 0;
+            return cfg;
+        }
+        // Reserve at most half of safe_cap for checkpoint slots (at least 1), rest for blocks (at least 1).
+        const uint64_t max_nc_by_cap = std::max<uint64_t>(1ull, (safe_cap / 2ull) / cfg.ckpt_stride);
+        nc = uint32_t(std::min<uint64_t>(nc, max_nc_by_cap));
+        if (compute_offsets(1u, nc, cfg) > safe_cap) nc = 1u;
+        const uint64_t ckpt_bytes = uint64_t(nc) * cfg.ckpt_stride;
+        const uint64_t meta_est = 4096ull + align4k(uint64_t(nc) * sizeof(PeerCkptMeta));
+        const uint64_t rem_for_blks = (safe_cap > ckpt_bytes + meta_est) ? (safe_cap - ckpt_bytes - meta_est) : 0ull;
+        const uint64_t per_blk_tot = cfg.block_stride + sizeof(PeerBlockMeta);
+        nb = uint32_t(std::clamp<uint64_t>(rem_for_blks / std::max<uint64_t>(1ull, per_blk_tot), 1ull, 524288ull));
+        while (nb > 1u && compute_offsets(nb, nc, cfg) > safe_cap) --nb;
+        while (nc > 1u && compute_offsets(nb, nc, cfg) > safe_cap) --nc;
+        if (compute_offsets(nb, nc, cfg) > safe_cap) {
+            effective_budget_bytes = 0;
+            cfg.max_blocks = 0;
+            cfg.max_ckpts = 0;
+            cfg.total_bytes = 0;
+            return cfg;
+        }
+        const uint64_t slot_cap_b = uint64_t(nb) * layout.block_bytes + uint64_t(nc) * layout.max_ckpt_bytes;
+        effective_budget_bytes = std::min(effective_budget_bytes, std::min(safe_cap, slot_cap_b));
+        return cfg;
     }
+
+    (void)compute_offsets(nb, nc, cfg);
     return cfg;
 }
 
@@ -540,7 +587,22 @@ void PrefixShmPool::create_owner(const Config& cfg) {
     block_data_off_ = cfg_.block_data_off;
     ckpt_data_off_ = cfg_.ckpt_data_off;
     if (!cfg_.shm_share) {
-        local_blocks_.resize(cfg_.max_blocks);
+        if (cfg_.map_host_pcie) {
+            devva_pool_ = std::make_unique<PrefixDevVaSlabPool>();
+            PrefixDevVaSlabPool::Config sc;
+            sc.block_bytes = cfg_.block_stride;
+            sc.ram_budget_bytes = uint64_t(cfg_.max_blocks) * cfg_.block_stride;
+            sc.max_slots_per_slab = 32u;
+            sc.map_host_pcie = cfg_.map_host_pcie;
+            sc.unmap_host_pcie = cfg_.unmap_host_pcie;
+            devva_pool_->init(sc);
+            local_block_ptrs_.assign(cfg_.max_blocks, nullptr);
+            local_block_dev_vas_.assign(cfg_.max_blocks, 0ull);
+            local_block_slab_idx_.assign(cfg_.max_blocks, 0u);
+            local_block_slot_idx_.assign(cfg_.max_blocks, 0u);
+        } else {
+            local_blocks_.resize(cfg_.max_blocks);
+        }
         local_ckpts_.resize(cfg_.max_ckpts);
         active_ = true;
         return;
@@ -559,6 +621,27 @@ void PrefixShmPool::create_owner(const Config& cfg) {
         throw std::runtime_error("PrefixShmPool: ftruncate(" + std::to_string(cfg_.total_bytes) +
                                  ") failed: " + std::strerror(err));
     }
+    {
+        // Only pre-back the compact metadata header + directory tables (~few MiB) at startup.
+        // Keeping block/checkpoint data regions sparse until per-slot allocation avoids exhausting
+        // local NUMA hugepages on startup while ensure_*_backed() guarantees SIGBUS-free ENOSPC handling.
+        const uint64_t meta_bytes = std::min<uint64_t>(cfg_.block_data_off, cfg_.total_bytes);
+        int fa_rc = 0;
+        if (meta_bytes > 0) {
+            do {
+                fa_rc = ::posix_fallocate(fd_, 0, off_t(meta_bytes));
+            } while (fa_rc == EINTR);
+        }
+        if (fa_rc != 0 && fa_rc != EOPNOTSUPP) {
+            ::close(fd_);
+            fd_ = -1;
+            ::shm_unlink(cfg_.shm_name.c_str());
+            throw std::runtime_error("PrefixShmPool: posix_fallocate(meta=" + std::to_string(meta_bytes) +
+                                     ") failed (no SIGBUS overcommit): " + std::strerror(fa_rc));
+        }
+    }
+    block_backed_.assign(cfg_.max_blocks, 0u);
+    ckpt_backed_.assign(cfg_.max_ckpts, 0u);
     void* p = ::mmap(nullptr, size_t(cfg_.total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
     if (p == MAP_FAILED) {
         const int err = errno;
@@ -574,7 +657,11 @@ void PrefixShmPool::create_owner(const Config& cfg) {
     ::shm_unlink(lname.c_str());
     lease_fd_ = ::shm_open(lname.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (lease_fd_ >= 0) {
-        if (::ftruncate(lease_fd_, 4096) == 0) {
+        int lfa = 0;
+        do {
+            lfa = ::posix_fallocate(lease_fd_, 0, 4096);
+        } while (lfa == EINTR);
+        if (::ftruncate(lease_fd_, 4096) == 0 && (lfa == 0 || lfa == EOPNOTSUPP)) {
             void* lp = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, lease_fd_, 0);
             if (lp != MAP_FAILED) {
                 std::memset(lp, 0, 4096);
@@ -627,7 +714,22 @@ void PrefixShmPool::attach_worker(const Config& cfg) {
     block_data_off_ = cfg_.block_data_off;
     ckpt_data_off_ = cfg_.ckpt_data_off;
     if (!cfg_.shm_share) {
-        local_blocks_.resize(cfg_.max_blocks);
+        if (cfg_.map_host_pcie) {
+            devva_pool_ = std::make_unique<PrefixDevVaSlabPool>();
+            PrefixDevVaSlabPool::Config sc;
+            sc.block_bytes = cfg_.block_stride;
+            sc.ram_budget_bytes = uint64_t(cfg_.max_blocks) * cfg_.block_stride;
+            sc.max_slots_per_slab = 32u;
+            sc.map_host_pcie = cfg_.map_host_pcie;
+            sc.unmap_host_pcie = cfg_.unmap_host_pcie;
+            devva_pool_->init(sc);
+            local_block_ptrs_.assign(cfg_.max_blocks, nullptr);
+            local_block_dev_vas_.assign(cfg_.max_blocks, 0ull);
+            local_block_slab_idx_.assign(cfg_.max_blocks, 0u);
+            local_block_slot_idx_.assign(cfg_.max_blocks, 0u);
+        } else {
+            local_blocks_.resize(cfg_.max_blocks);
+        }
         local_ckpts_.resize(cfg_.max_ckpts);
         active_ = true;
         return;
@@ -673,8 +775,15 @@ void PrefixShmPool::detach() {
         ::shm_unlink(cfg_.shm_name.c_str());
         ::shm_unlink(lease_shm_name(cfg_.shm_name).c_str());
     }
+    block_backed_.clear();
+    ckpt_backed_.clear();
     local_blocks_.clear();
     local_ckpts_.clear();
+    devva_pool_.reset();
+    local_block_ptrs_.clear();
+    local_block_dev_vas_.clear();
+    local_block_slab_idx_.clear();
+    local_block_slot_idx_.clear();
     block_data_off_ = 0;
     ckpt_data_off_ = 0;
     active_ = false;
@@ -701,12 +810,55 @@ PeerCkptMeta* PrefixShmPool::ckpt_meta_ptr(uint32_t slot) noexcept {
     return reinterpret_cast<PeerCkptMeta*>(base_ + cfg_.ckpt_meta_off) + slot;
 }
 
+bool PrefixShmPool::ensure_block_backed(uint32_t slot) noexcept {
+    if (!active_ || slot >= cfg_.max_blocks) return false;
+    if (!cfg_.shm_share) return true;
+    if (slot < block_backed_.size() && block_backed_[slot] != 0u) return true;
+    if (fd_ < 0) return false;
+    const off_t off = off_t(block_data_off_ + uint64_t(slot) * cfg_.block_stride);
+    int rc = 0;
+    do {
+        rc = ::posix_fallocate(fd_, off, off_t(cfg_.block_stride));
+    } while (rc == EINTR);
+    if (rc != 0 && rc != EOPNOTSUPP) return false;
+    if (slot < block_backed_.size()) block_backed_[slot] = 1u;
+    return true;
+}
+
+bool PrefixShmPool::ensure_ckpt_backed(uint32_t slot) noexcept {
+    if (!active_ || slot >= cfg_.max_ckpts) return false;
+    if (!cfg_.shm_share) return true;
+    if (slot < ckpt_backed_.size() && ckpt_backed_[slot] != 0u) return true;
+    if (fd_ < 0) return false;
+    const off_t off = off_t(ckpt_data_off_ + uint64_t(slot) * cfg_.ckpt_stride);
+    int rc = 0;
+    do {
+        rc = ::posix_fallocate(fd_, off, off_t(cfg_.ckpt_stride));
+    } while (rc == EINTR);
+    if (rc != 0 && rc != EOPNOTSUPP) return false;
+    if (slot < ckpt_backed_.size()) ckpt_backed_[slot] = 1u;
+    return true;
+}
+
 uint8_t* PrefixShmPool::block_ptr(uint32_t slot) {
     if (!active_ || slot >= cfg_.max_blocks) {
         throw std::out_of_range("PrefixShmPool::block_ptr slot out of range");
     }
     if (cfg_.shm_share) {
+        if (owner_ && !ensure_block_backed(slot)) {
+            throw std::runtime_error("PrefixShmPool: /dev/shm ENOSPC backing block slot " + std::to_string(slot));
+        }
         return base_ + block_data_off_ + uint64_t(slot) * cfg_.block_stride;
+    }
+    if (devva_pool_) {
+        if (!local_block_ptrs_[slot]) {
+            const PrefixDevVaSlot s = devva_pool_->acquire_slot();
+            local_block_ptrs_[slot] = s.host_ptr;
+            local_block_dev_vas_[slot] = s.dev_va;
+            local_block_slab_idx_[slot] = s.slab_idx;
+            local_block_slot_idx_[slot] = s.slot_idx;
+        }
+        return local_block_ptrs_[slot];
     }
     auto& buf = local_blocks_[slot];
     if (buf.size() < cfg_.block_stride) buf.resize(size_t(cfg_.block_stride));
@@ -720,9 +872,21 @@ const uint8_t* PrefixShmPool::block_ptr_const(uint32_t slot) const {
     if (cfg_.shm_share) {
         return base_ + block_data_off_ + uint64_t(slot) * cfg_.block_stride;
     }
+    if (devva_pool_) {
+        if (!local_block_ptrs_[slot]) {
+            throw std::runtime_error("PrefixShmPool: unallocated local devva block slot");
+        }
+        return local_block_ptrs_[slot];
+    }
     const auto& buf = local_blocks_[slot];
     if (buf.empty()) throw std::runtime_error("PrefixShmPool: unallocated local block slot");
     return buf.data();
+}
+
+uint64_t PrefixShmPool::block_dev_va(uint32_t slot) const noexcept {
+    // Strictly never expose/pin DevVA for sparse /dev/shm mappings.
+    if (!active_ || cfg_.shm_share || !devva_pool_ || slot >= local_block_dev_vas_.size()) return 0ull;
+    return local_block_dev_vas_[slot];
 }
 
 uint8_t* PrefixShmPool::ckpt_ptr(uint32_t slot) {
@@ -730,6 +894,9 @@ uint8_t* PrefixShmPool::ckpt_ptr(uint32_t slot) {
         throw std::out_of_range("PrefixShmPool::ckpt_ptr slot out of range");
     }
     if (cfg_.shm_share) {
+        if (owner_ && !ensure_ckpt_backed(slot)) {
+            throw std::runtime_error("PrefixShmPool: /dev/shm ENOSPC backing ckpt slot " + std::to_string(slot));
+        }
         return base_ + ckpt_data_off_ + uint64_t(slot) * cfg_.ckpt_stride;
     }
     auto& buf = local_ckpts_[slot];
@@ -941,6 +1108,20 @@ void PrefixShmPool::release_block_slot(uint32_t slot) {
             (void)::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, off_t(cfg_.block_stride));
         }
 #endif
+        if (slot < block_backed_.size()) block_backed_[slot] = 0u;
+    } else if (devva_pool_) {
+        if (slot < local_block_ptrs_.size() && local_block_ptrs_[slot]) {
+            devva_pool_->release_slot(PrefixDevVaSlot{
+                local_block_ptrs_[slot],
+                local_block_dev_vas_[slot],
+                local_block_slab_idx_[slot],
+                local_block_slot_idx_[slot],
+            });
+            local_block_ptrs_[slot] = nullptr;
+            local_block_dev_vas_[slot] = 0ull;
+            local_block_slab_idx_[slot] = 0u;
+            local_block_slot_idx_[slot] = 0u;
+        }
     } else {
         std::vector<uint8_t>().swap(local_blocks_[slot]);
     }
@@ -956,6 +1137,7 @@ void PrefixShmPool::release_ckpt_slot(uint32_t slot) {
             (void)::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, off_t(cfg_.ckpt_stride));
         }
 #endif
+        if (slot < ckpt_backed_.size()) ckpt_backed_[slot] = 0u;
     } else {
         std::vector<uint8_t>().swap(local_ckpts_[slot]);
     }
@@ -1519,6 +1701,7 @@ struct PrefixDiskStore::Impl {
     mutable std::mutex mu;
     std::unordered_map<Hash128Key, DiskBlockEntry, Hash128KeyHasher> disk_blocks;
     std::unordered_map<Hash128Key, uint32_t, Hash128KeyHasher> in_flight_blocks;
+    std::unordered_map<std::string, uint32_t> in_flight_ckpts;
     std::unordered_map<std::string, DiskCkptEntry> disk_ckpts;
     uint64_t disk_used_bytes = 0;
     uint64_t lru_clock = 0;
@@ -1572,6 +1755,7 @@ void PrefixDiskStore::init(const Config& cfg, const PrefixKvLayout& layout) {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->disk_blocks.clear();
         impl_->in_flight_blocks.clear();
+        impl_->in_flight_ckpts.clear();
         impl_->disk_ckpts.clear();
         impl_->disk_used_bytes = 0;
         impl_->lru_clock = 0;
@@ -1653,14 +1837,20 @@ void PrefixDiskStore::init(const Config& cfg, const PrefixKvLayout& layout) {
                 }
                 (void)execute_persist_batch_sync(job.blocks, job.meta,
                                                  job.ckpt_payload.data(), job.ckpt_payload.size());
-                if (!job.blocks.empty()) {
+                {
+                    const std::string cpath = ckpt_path(job.meta.full_key, job.meta.prefix_len, job.meta.full_40l);
                     std::lock_guard<std::mutex> mlk(impl_->mu);
-                    for (const auto& b : job.blocks) {
-                        auto it = impl_->in_flight_blocks.find({b.key.h1, b.key.h2});
+                    for (const auto& bk : job.meta.block_keys) {
+                        auto it = impl_->in_flight_blocks.find({bk.h1, bk.h2});
                         if (it != impl_->in_flight_blocks.end()) {
                             if (it->second <= 1u) impl_->in_flight_blocks.erase(it);
                             else --it->second;
                         }
+                    }
+                    auto cit = impl_->in_flight_ckpts.find(cpath);
+                    if (cit != impl_->in_flight_ckpts.end()) {
+                        if (cit->second <= 1u) impl_->in_flight_ckpts.erase(cit);
+                        else --cit->second;
                     }
                 }
                 {
@@ -1931,6 +2121,10 @@ void PrefixDiskStore::bootstrap_index_locked() {
 
 void PrefixDiskStore::enforce_budget_locked(const std::string& protected_ckpt_path) {
     if (max_disk_bytes_ == 0ull) return;
+    auto is_block_inflight = [&](const Hash128Key& hk) noexcept -> bool {
+        auto iit = impl_->in_flight_blocks.find(hk);
+        return iit != impl_->in_flight_blocks.end() && iit->second > 0u;
+    };
     while (impl_->disk_used_bytes > max_disk_bytes_) {
         std::string victim_path;
         uint64_t best_tick = std::numeric_limits<uint64_t>::max();
@@ -1952,10 +2146,11 @@ void PrefixDiskStore::enforce_budget_locked(const std::string& protected_ckpt_pa
                                              : 0ull;
                 ++impl_->disk_evictions;
                 for (const auto& bk : ce.block_keys) {
-                    auto bit = impl_->disk_blocks.find({bk.h1, bk.h2});
+                    const Hash128Key hk{bk.h1, bk.h2};
+                    auto bit = impl_->disk_blocks.find(hk);
                     if (bit != impl_->disk_blocks.end()) {
                         if (bit->second.ref_count > 0) --bit->second.ref_count;
-                        if (bit->second.ref_count == 0) {
+                        if (bit->second.ref_count == 0 && !is_block_inflight(hk)) {
                             ::unlink(bit->second.path.c_str());
                             impl_->disk_used_bytes = (impl_->disk_used_bytes >= bit->second.file_bytes)
                                                          ? (impl_->disk_used_bytes - bit->second.file_bytes)
@@ -1968,12 +2163,12 @@ void PrefixDiskStore::enforce_budget_locked(const std::string& protected_ckpt_pa
             }
             continue;
         }
-        // Fallback: evict oldest unreferenced orphan block if any
+        // Fallback: evict oldest unreferenced orphan block (never unlink blocks pinned by queued PersistJobs)
         Hash128Key orphan_key{};
         bool found_orphan = false;
         uint64_t best_btick = std::numeric_limits<uint64_t>::max();
         for (const auto& [hk, be] : impl_->disk_blocks) {
-            if (be.ref_count == 0 && be.lru_tick < best_btick) {
+            if (be.ref_count == 0 && !is_block_inflight(hk) && be.lru_tick < best_btick) {
                 best_btick = be.lru_tick;
                 orphan_key = hk;
                 found_orphan = true;
@@ -2021,6 +2216,21 @@ bool PrefixDiskStore::has_block_verified_or_inflight(PrefixHash128 key) const {
     if (it != impl_->disk_blocks.end() && it->second.payload_verified) return true;
     auto iit = impl_->in_flight_blocks.find({key.h1, key.h2});
     return iit != impl_->in_flight_blocks.end() && iit->second > 0u;
+}
+
+bool PrefixDiskStore::has_ckpt_verified(PrefixHash128 full_key, int prefix_len, bool full_40l) const {
+    if (!enabled() || !impl_) return false;
+    const std::string p = ckpt_path(full_key, prefix_len, full_40l);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->disk_ckpts.find(p) != impl_->disk_ckpts.end();
+}
+
+bool PrefixDiskStore::has_ckpt_inflight(PrefixHash128 full_key, int prefix_len, bool full_40l) const {
+    if (!enabled() || !impl_) return false;
+    const std::string p = ckpt_path(full_key, prefix_len, full_40l);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto it = impl_->in_flight_ckpts.find(p);
+    return it != impl_->in_flight_ckpts.end() && it->second > 0u;
 }
 
 bool PrefixDiskStore::has_block(PrefixHash128 key) const {
@@ -2367,11 +2577,15 @@ bool PrefixDiskStore::persist_ckpt_batch(std::vector<PendingBlockData> blocks, D
             ++impl_->disk_async_dropped;
             return false;
         }
-        if (!blocks.empty()) {
+        {
+            const std::string cpath = ckpt_path(meta.full_key, meta.prefix_len, meta.full_40l);
             std::lock_guard<std::mutex> mlk(impl_->mu);
-            for (const auto& b : blocks) {
-                ++impl_->in_flight_blocks[{b.key.h1, b.key.h2}];
+            // Pin ALL blocks referenced by meta.block_keys (including already-on-disk shared blocks!)
+            // so enforce_budget_locked cannot unlink them while this PersistJob is queued/executing.
+            for (const auto& bk : meta.block_keys) {
+                ++impl_->in_flight_blocks[{bk.h1, bk.h2}];
             }
+            ++impl_->in_flight_ckpts[cpath];
         }
         Impl::PersistJob job;
         job.blocks = std::move(blocks);
@@ -2776,7 +2990,19 @@ bool PrefixRadixDir::evict_one_lru(std::vector<EvictedSlot>* out_evicted, uint64
     auto it = ckpts_.find(victim_id);
     auto& c = it->second;
     const uint32_t anchor_id = c.anchor_node;
-    if (c.on_disk && disk_ && disk_->enabled()) {
+    const bool ckpt_backed_on_disk =
+        disk_ && disk_->enabled() &&
+        (disk_->has_ckpt_verified(c.full_key, c.prefix_len, c.full_40l) ||
+         disk_->has_ckpt_inflight(c.full_key, c.prefix_len, c.full_40l));
+    if (ckpt_backed_on_disk) {
+        c.on_disk = true;
+        uint32_t u = anchor_id;
+        while (u != 0u && u < nodes_.size()) {
+            if (disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+                nodes_[u].on_disk = true;
+            }
+            u = nodes_[u].parent_id;
+        }
         // Evict from RAM/shm only; retain lightweight disk-backed metadata for lazy reload!
         const int32_t slot = c.ckpt_slot;
         c.ckpt_slot = -1;
@@ -3036,15 +3262,59 @@ bool PrefixRadixDir::materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vect
     }
     const uint64_t t_load0 = peer_monotonic_ns();
 
-    // Allocate slots & load missing blocks from NVMe via parallel mmap + MADV_WILLNEED.
+    // Allocate slots & verify /dev/shm physical backing before loading from NVMe (SIGBUS-free on ENOSPC).
+    // On dynamic /dev/shm pressure (ENOSPC while unbacked free slots exist), evict backed LRU checkpoints
+    // (triggering FALLOC_FL_PUNCH_HOLE) and retry before failing closed.
     std::vector<std::pair<uint32_t, int32_t>> loaded_blocks;
     loaded_blocks.reserve(missing_nodes.size());
     std::vector<uint8_t*> dst_ptrs(missing_nodes.size(), nullptr);
+    bool backing_ok = true;
     for (size_t i = 0; i < missing_nodes.size(); ++i) {
         const int32_t slot = free_block_slots_.back();
         free_block_slots_.pop_back();
+        bool ok_slot = pool_->ensure_block_backed(uint32_t(slot));
+        while (!ok_slot && evict_one_lru(out_evicted, ckpt.id)) {
+            ok_slot = pool_->ensure_block_backed(uint32_t(slot));
+        }
+        if (!ok_slot) {
+            free_block_slots_.push_back(slot);
+            backing_ok = false;
+            break;
+        }
         loaded_blocks.push_back({missing_nodes[i], slot});
         dst_ptrs[i] = pool_->block_ptr(uint32_t(slot));  // materialize local buffer on main thread if !shm_share
+    }
+    int32_t loaded_ckpt_slot = -1;
+    if (backing_ok && need_ckpt_load) {
+        const int32_t cslot = free_ckpt_slots_.back();
+        free_ckpt_slots_.pop_back();
+        bool ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot));
+        while (!ok_cslot && evict_one_lru(out_evicted, ckpt.id)) {
+            ok_cslot = pool_->ensure_ckpt_backed(uint32_t(cslot));
+        }
+        if (!ok_cslot) {
+            free_ckpt_slots_.push_back(cslot);
+            backing_ok = false;
+        } else {
+            loaded_ckpt_slot = cslot;
+        }
+    }
+    if (!backing_ok) {
+        for (const auto& [u, slot] : loaded_blocks) {
+            (void)u;
+            pool_->release_block_slot(uint32_t(slot));
+            free_block_slots_.push_back(slot);
+        }
+        if (loaded_ckpt_slot >= 0) {
+            pool_->release_ckpt_slot(uint32_t(loaded_ckpt_slot));
+            free_ckpt_slots_.push_back(loaded_ckpt_slot);
+        }
+        if (ram_tip != 0) {
+            pin_ram_chain(ram_tip, -1);
+            release_ram_chain_if_unused(ram_tip, out_evicted);
+            free_block_node_if_unused(ram_tip, out_evicted);
+        }
+        return false;
     }
 
     std::atomic<bool> blocks_ok{true};
@@ -3081,10 +3351,7 @@ bool PrefixRadixDir::materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vect
     bool load_ok = blocks_ok.load(std::memory_order_relaxed);
     if (!load_ok) out_corrupt = true;
 
-    int32_t loaded_ckpt_slot = -1;
     if (load_ok && need_ckpt_load) {
-        loaded_ckpt_slot = free_ckpt_slots_.back();
-        free_ckpt_slots_.pop_back();
         PrefixDiskStore::DiskCkptMeta dm;
         dm.full_key = ckpt.full_key;
         dm.prefix_len = ckpt.prefix_len;
@@ -3097,6 +3364,10 @@ bool PrefixRadixDir::materialize_ckpt_from_disk(CkptEntry& ckpt, const std::vect
             load_ok = false;
             out_corrupt = true;
         }
+    } else if (!load_ok && loaded_ckpt_slot >= 0) {
+        pool_->release_ckpt_slot(uint32_t(loaded_ckpt_slot));
+        free_ckpt_slots_.push_back(loaded_ckpt_slot);
+        loaded_ckpt_slot = -1;
     }
     disk_->record_load_ms(double(peer_monotonic_ns() - t_load0) * 1e-6);
 
@@ -3331,6 +3602,52 @@ PrefixRadixDir::SavePlan PrefixRadixDir::prepare_save(const int32_t* prompt, int
         return plan;
     }
 
+    // Ensure physical /dev/shm backing for the newly allocated checkpoint & block slots BEFORE
+    // dispatching CMD_PREFIX_SAVE (SIGBUS-free fail-closed on ENOSPC without pre-allocating 32 GiB).
+    // If /dev/shm shrinks dynamically while unbacked free slots exist, evict backed LRU checkpoints
+    // (FALLOC_FL_PUNCH_HOLE) and retry so prefix saves never permanently wedge.
+    const int32_t cand_cslot = free_ckpt_slots_.back();
+    free_ckpt_slots_.pop_back();
+    bool cslot_popped = true;
+    bool slots_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cand_cslot));
+    while (!slots_backed && evict_one_lru(&plan.evicted_slots, existing_disk_cid)) {
+        slots_backed = pool_->ensure_ckpt_backed(uint32_t(cand_cslot));
+    }
+    std::vector<int32_t> picked_bslots;
+    if (slots_backed) {
+        picked_bslots.reserve(size_t(num_new_blocks));
+        for (int k = 0; k < num_new_blocks; ++k) {
+            const int32_t bslot = free_block_slots_.back();
+            free_block_slots_.pop_back();
+            bool ok_b = !pool_ || pool_->ensure_block_backed(uint32_t(bslot));
+            while (!ok_b && evict_one_lru(&plan.evicted_slots, existing_disk_cid)) {
+                ok_b = pool_->ensure_block_backed(uint32_t(bslot));
+            }
+            if (!ok_b) {
+                free_block_slots_.push_back(bslot);
+                slots_backed = false;
+                break;
+            }
+            picked_bslots.push_back(bslot);
+        }
+    }
+    if (!slots_backed) {
+        if (cslot_popped) {
+            if (pool_) pool_->release_ckpt_slot(uint32_t(cand_cslot));
+            free_ckpt_slots_.push_back(cand_cslot);
+        }
+        for (int32_t bs : picked_bslots) {
+            if (pool_) pool_->release_block_slot(uint32_t(bs));
+            free_block_slots_.push_back(bs);
+        }
+        if (ram_tip != 0) {
+            pin_ram_chain(ram_tip, -1);
+            release_ram_chain_if_unused(ram_tip, &plan.evicted_slots);
+            free_block_node_if_unused(ram_tip, &plan.evicted_slots);
+        }
+        return plan;
+    }
+
     plan.should_save = true;
     plan.ckpt_id = (existing_disk_cid != 0) ? existing_disk_cid : (next_ckpt_id_++);
     plan.prefix_len = P;
@@ -3339,14 +3656,11 @@ PrefixRadixDir::SavePlan PrefixRadixDir::prepare_save(const int32_t* prompt, int
     plan.first_new_block = ram_blocks;
     plan.num_new_blocks = num_new_blocks;
     plan.ckpt_bytes = ckpt_b;
-    plan.ckpt_slot = free_ckpt_slots_.back();
-    free_ckpt_slots_.pop_back();
-    plan.new_block_slots.resize(size_t(num_new_blocks));
+    plan.ckpt_slot = cand_cslot;
+    plan.new_block_slots = std::move(picked_bslots);
     plan.new_block_keys.resize(size_t(num_new_blocks));
     plan.new_block_mm_salts.resize(size_t(num_new_blocks));
     for (int k = 0; k < num_new_blocks; ++k) {
-        plan.new_block_slots[size_t(k)] = free_block_slots_.back();
-        free_block_slots_.pop_back();
         plan.new_block_keys[size_t(k)] = all_block_keys[size_t(ram_blocks + k)];
         plan.new_block_mm_salts[size_t(k)] = all_block_salts[size_t(ram_blocks + k)];
     }
@@ -3451,7 +3765,8 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
             bkeys[size_t(b)] = nodes_[u].key;
             bsalts[size_t(b)] = nodes_[u].mm_salt;
             if (nodes_[u].mm_salt.h1 != 0ull || nodes_[u].mm_salt.h2 != 0ull) any_vl_salt = true;
-            if (!nodes_[u].on_disk || !disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+            if (!disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+                nodes_[u].on_disk = false;
                 if (nodes_[u].block_slot >= 0) {
                     PrefixDiskStore::PendingBlockData pbd;
                     pbd.key = nodes_[u].key;
@@ -3463,6 +3778,8 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
                 } else {
                     chain_complete = false;
                 }
+            } else if (disk_->has_block_verified(nodes_[u].key)) {
+                nodes_[u].on_disk = true;
             }
             u = nodes_[u].parent_id;
         }
@@ -3481,9 +3798,16 @@ void PrefixRadixDir::commit_save(const SavePlan& plan, const int32_t* prompt) {
             if (any_vl_salt) dm.block_mm_salts = std::move(bsalts);
             const uint8_t* csrc = pool_->ckpt_ptr_const(uint32_t(plan.ckpt_slot));
             std::vector<uint8_t> ckpt_copy(csrc, csrc + size_t(plan.ckpt_bytes));
-            ckpt_on_disk = disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
-            if (ckpt_on_disk) {
+            const bool queued_or_written =
+                disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
+            if (queued_or_written && !disk_->async_writes()) {
+                ckpt_on_disk = true;
                 for (uint32_t pn : pending_nodes) nodes_[pn].on_disk = true;
+            } else {
+                ckpt_on_disk = disk_->has_ckpt_verified(plan.full_key, plan.prefix_len, plan.full_40l);
+                for (uint32_t pn : pending_nodes) {
+                    if (disk_->has_block_verified(nodes_[pn].key)) nodes_[pn].on_disk = true;
+                }
             }
         }
     }
@@ -3601,6 +3925,17 @@ bool PrefixRadixDir::attach_interior_ckpt(const int32_t* prompt, int P, int rmin
 
     const int32_t cslot = free_ckpt_slots_.back();
     free_ckpt_slots_.pop_back();
+    bool cslot_backed = !pool_ || pool_->ensure_ckpt_backed(uint32_t(cslot));
+    while (!cslot_backed && evict_one_lru(out_evicted, existing_disk_cid)) {
+        cslot_backed = pool_->ensure_ckpt_backed(uint32_t(cslot));
+    }
+    if (!cslot_backed) {
+        free_ckpt_slots_.push_back(cslot);
+        pin_ram_chain(cur, -1);
+        release_ram_chain_if_unused(cur, out_evicted);
+        free_block_node_if_unused(cur, out_evicted);
+        return false;
+    }
     std::memcpy(pool_->ckpt_ptr(uint32_t(cslot)), ckpt_blob, ckpt_bytes);
 
     bool ckpt_on_disk = false;
@@ -3614,7 +3949,8 @@ bool PrefixRadixDir::attach_interior_ckpt(const int32_t* prompt, int P, int rmin
         for (int b = n_blocks - 1; b >= 0; --b) {
             bkeys[size_t(b)] = nodes_[u].key;
             bsalts[size_t(b)] = nodes_[u].mm_salt;
-            if (!nodes_[u].on_disk || !disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+            if (!disk_->has_block_verified_or_inflight(nodes_[u].key)) {
+                nodes_[u].on_disk = false;
                 if (nodes_[u].block_slot >= 0) {
                     PrefixDiskStore::PendingBlockData pbd;
                     pbd.key = nodes_[u].key;
@@ -3626,6 +3962,8 @@ bool PrefixRadixDir::attach_interior_ckpt(const int32_t* prompt, int P, int rmin
                 } else {
                     chain_complete = false;
                 }
+            } else if (disk_->has_block_verified(nodes_[u].key)) {
+                nodes_[u].on_disk = true;
             }
             u = nodes_[u].parent_id;
         }
@@ -3642,9 +3980,16 @@ bool PrefixRadixDir::attach_interior_ckpt(const int32_t* prompt, int P, int rmin
             dm.block_keys = std::move(bkeys);
             if (any_vl) dm.block_mm_salts = std::move(bsalts);
             std::vector<uint8_t> ckpt_copy(ckpt_blob, ckpt_blob + ckpt_bytes);
-            ckpt_on_disk = disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
-            if (ckpt_on_disk) {
+            const bool queued_or_written =
+                disk_->persist_ckpt_batch(std::move(pending_blocks), std::move(dm), std::move(ckpt_copy));
+            if (queued_or_written && !disk_->async_writes()) {
+                ckpt_on_disk = true;
                 for (uint32_t pn : pending_nodes) nodes_[pn].on_disk = true;
+            } else {
+                ckpt_on_disk = disk_->has_ckpt_verified(kh, P, /*full_40l=*/false);
+                for (uint32_t pn : pending_nodes) {
+                    if (disk_->has_block_verified(nodes_[pn].key)) nodes_[pn].on_disk = true;
+                }
             }
         }
     }

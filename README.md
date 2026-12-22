@@ -90,13 +90,26 @@ With adaptive speculation (`--smart-dyn-k auto`, on by default), GaudiRun tracks
 
 In accuracy checks, 8-card low-latency perplexity matches the BF16 oracle (`1.656315` vs `1.656263`), batch invariance holds `0` argmax flips from `C=3` to `128`, and `215+` arbitrary speculative tree topologies match exact logits (`0/129,280` mismatches).
 
+### Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) Multi-Topology Benchmarks
+
+In addition to `DeepSeek-V4.1-Flash`, the same `g2m_server` binary ships a full Direct-SCAL backend for **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`)** (32 GDP + 8 Sparse MQA-DSA layers, 512 MXFP4 MoE experts, MTP-3 speculative decoding, on-HPU 30-layer Pixtral Vision, and native RoCEv2 collectives via `--comm-backend native`). Measured cold (`--prefix-cache-mb 0`, `T=0.0`, SynapseAI 1.24.1 on HL-225):
+
+| Topology | Cards & Profile | Context & Free HBM/Card | Accuracy & Long-Context | 64K Cold Prefill | Decode Throughput (`E2E` / `Steady`) |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **`1c` / `4c DP4`** | 1× or 4× HL-225 (`--profile throughput`) | `262K`, `17.2 GiB` free (`cp=39.9 MiB`) | Same MXFP4/FP8 engine (`1c` raw `B=1/B=8 = 113.4/363.5 tok/s`) | `~3.7K tok/s` (`1c` `PF4096`) | `DP4`: `C=1 139.8`, `C=4 517.4`, `C=16 931.7`, `C=32 1,277.4–1,284.2` (`1,292.7 tok/s` @ `mt=512`) |
+| **`2c TP2`** | 2× HL-225 (`--profile interactive`) | `262K`, `42.4 GiB` free (`cp=63.4 MiB`) | `PPL 4.292107`, `DECODE-TF 0.0184`, `LONG-TF 0.0198`, **Needle `64K 3/3`** | **`4,525–4,530 tok/s`** (`13.67 s`, `62K`) | `C=1 192.8 / 228.9`, `C=4 320.2 / 436.4`, `C=8 375.9 / 511.3` (`mt=128`; `C=8 438.3 / 519.0 tok/s` @ `mt=256`) |
+| **`4c TP4`** | 4× HL-225 (`--profile interactive`) | `262K`–`1M`, `57.9 GiB` free (`cp=61.8 MiB`) | `PPL 4.303540`, `DECODE-TF 0.0171`, `LONG-TF 0.0159`, **Needle `64K/256K/1M` `9/9`** | **`4,720–7,481 tok/s`** (`64K 3/3` `34.5 s`; `256K 3.2K–3.6K`) | `C=1 160.1–162.6` (`64K 178.9`, `260K 153.5`, `1M 105.2–106.9`), `C=4 334.8`, `C=8 448.7–489.5 tok/s` |
+| **`4c DP2×TP2`** | 4× HL-225 (`--profile throughput`, `512K`) | `512K`, `21.3 GiB` free (`cp=36.6 MiB`) | Dual `TP2` replicas (`max_slots=16`) | Auto-selected for `512K` throughput | `C=8 546.1–571.8 tok/s` E2E |
+
+> **On-HPU Pixtral Vision**: `4/4` FP32 parity (`cos 0.979–0.995`, `0` NaN across PNG/JPEG 4:2:0/4:2:2), `120.5 ms` smoke TTFT, and `1024 MiB` host-RAM SHA-256 embedding LRU (`+0 B` extra HBM).
+
 ---
 
 ## Host-CPU Image and Video Understanding
 
 Placing a 32-layer vision encoder inside Gaudi2 HBM permanently claims memory that LLM weights and long-context KV caches need, adding fragmentation and OOM risk even when most requests are text-only. GaudiRun runs the `926 MiB` BF16 vision tower out-of-process on the host's dual-socket Intel Xeon Platinum 8375C (AVX-512), using `0 B` of Gaudi2 HBM for the encoder. Only a `60 KiB` routing bias table loads onto the accelerator when vision is enabled.
 
-The isolated Python sidecar (`tools/vision_sidecar/server.py`) launches 8 pre-warmed worker processes pinned to 64 host cores disjoint from the accelerator driver cores. Embeddings cross to the C++ server over a local Unix domain socket via zero-copy `/dev/shm` leases with automatic orphan reclamation and a `512 MiB` SHA-256 embedding cache (`8-11 ms` on repeat images). Native video (`video_url`) decodes purely in memory through PyAV (`av.open(io.BytesIO(...))`) using uniform temporal anchors plus scene-cut sampling (up to 32 frames, 10 minutes, or 128 MiB), creating zero temporary files on disk. Built-in request defenses handle streaming `gzip`/`zstd` decompression and block zip-bombs, 32M-pixel image bombs, SSRF redirect chains, and image-placeholder injection.
+The isolated Python sidecar (`tools/vision_sidecar/server.py`) launches 8 pre-warmed worker processes pinned to 64 host cores disjoint from the accelerator driver cores. Embeddings cross to the C++ server over a local Unix domain socket via zero-copy `/dev/shm` leases with automatic orphan reclamation and a `1024 MiB` SHA-256 embedding cache (`--cache-mb 1024`, `8-11 ms` on repeat images). Native video (`video_url`) decodes purely in memory through PyAV (`av.open(io.BytesIO(...))`) using uniform temporal anchors plus scene-cut sampling (up to 32 frames, 10 minutes, or 128 MiB), creating zero temporary files on disk. Built-in request defenses handle streaming `gzip`/`zstd` decompression and block zip-bombs, 32M-pixel image bombs, SSRF redirect chains, and image-placeholder injection.
 
 | Multimodal Workload | Measured Latency | Accuracy and Resource Audit |
 |---|---|---|
@@ -116,7 +129,7 @@ Running vision on host AVX-512 cores works smoothly for interactive single-image
 - **Host RAM, Residency Protection, and Low-RAM NVMe Engram Tiering**:
   - `64 GiB` minimum (`16–64 GiB` Engram cache): Pack the `~203 GiB` Engram tables once into a `188.83 GiB` single-file `G2EP0001` archive (`g2m_pack_engram`) and stream misses from local NVMe through a `MAP_SHARED` TinyLFU row cache + cross-rank singleflight + `io_uring` `ReadFixed` `512 B` `O_DIRECT` (halving NVMe reads per miss, zero duplicate TP4 reads).
   - `128–256 GiB` recommended (NVMe sweet spot): `--engram-cache-gb 128` automatically promotes the full L1 table (`94.42 GiB`) into RAM and dedicates `33.58 GiB` (`127.7M` packed 264B rows) to L14 `O_DIRECT` caching, keeping Decode within `99.6%` of full-RAM speed (`C1 135.6` vs `136.1 tok/s`) with exact PPL.
-  - `512 GiB+` optimal (zero-degradation RAM residency): Default `--engram-residency auto` prewarms and locks 2 MiB chunks while preserving `--engram-residency-reserve-gb 32` headroom, monitored by a background `mincore()` watchdog; optional `g2m_engram_keeper` keeps tables pinned across restarts for `0s` re-prewarm.
+  - `512 GiB+` optimal (zero-degradation RAM residency): Default `--engram-residency auto` prewarms and locks 2 MiB chunks while accounting for `--prefix-cache-mb` and `--engram-residency-reserve-gb 32` headroom (with `MADV_DONTFORK` to avoid multi-rank fork PTE teardown overhead), monitored by a background `mincore()` watchdog; optional `g2m_engram_keeper` keeps tables pinned across restarts for `0s` re-prewarm.
 - **KV Accuracy**: Hardware-native block-wise `MXFP4` (`V41-FP4`) KV compression matches the BF16 oracle within `+0.000052` perplexity (`PPL 1.656315` vs `1.656263`, `0` argmax flips across `C=3` to `128`).
 - **One-Time MME Descriptors (`mme_descs/`)**: The `~40 MiB` directory (`500` GEMM shapes, `4,478` SynapseAI text dumps) is not committed to git and cannot be generated during `docker build` (it requires 1 live Gaudi2 card). Generate it once per Gaudi2 node via `g2m_direct_tool capture ./mme_descs 0`, then keep it at `./mme_descs` or mount it read-only into Docker.
 
@@ -163,14 +176,14 @@ python3 tools/pack_dsv41_g2w.py \
   --ckpt /mnt/models/DeepSeek-V4.1-Flash \
   --out-dir /dev/shm/g2m/dsv41_ep8
 
-# Bundled tpc/*.o (181 kernels) and tools/scal-g2m.json are auto-discovered relative to bin/
+# Bundled tpc/*.o (241 kernels) and tools/scal-g2m.json are auto-discovered relative to bin/
 ./bin/gaudirun --ckpt /mnt/models/DeepSeek-V4.1-Flash --max-seq-len 1048576 --max-slots 64 --kv-paged 1
 ```
 
 #### Option 3: Build from Source
 
 ```bash
-# Build C++20 runtime, g2m_server, g2m_direct_tool, and all 181 TPC .o kernels
+# Build C++20 runtime, g2m_server, g2m_direct_tool, and all 241 TPC .o kernels
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
@@ -235,9 +248,35 @@ export HABANA_VISIBLE_MODULES="0,1,2,3"
 
 For lower-latency 4-card interactive serving up to 128K with more MoE layers kept in HBM, change `--max-seq-len` to `131072`.
 
+#### 4. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `1c`/`2c TP2`/`4c TP4`/`DP4`/`DP2xTP2` + HPU Vision)
+
+```bash
+# 1. Pack Mistral 5 safetensors (MXFP4 experts) into a single G2EW0001 .g2w archive
+python3 tools/pack_mistral5_g2w.py \
+  --model-dir /mnt/models/NemoChonk-Nano-95B-A7B-Preview \
+  --out /dev/shm/g2m/mistral5_nano.g2w
+
+# 2. Optional: extract the 278-tensor BF16 Pixtral vision bundle (G2MV0001) for on-HPU vision
+python3 tools/extract_mistral5_vision.py \
+  --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview \
+  --out-dir /var/lib/g2m/vision \
+  --shm-dir /dev/shm/g2m/vision
+
+# 3. Launch 4-card Mistral 5 (`--arch auto` also detects Mistral 5 from G2EW0001 / tekken.json)
+./build/g2m_server \
+  --arch mistral5 --modules 0,1,2,3 \
+  --ckpt /mnt/models/NemoChonk-Nano-95B-A7B-Preview \
+  --weights /dev/shm/g2m/mistral5_nano.g2w \
+  --mme-desc ./mme_descs_m5 \
+  --port 8082 --max-seq-len 131072 --prefix-cache-mb 16384 \
+  --vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin
+```
+
+Use `--modules 0,1` for dual-card `TP2`, `--profile throughput` for `DP4` (4x single-card replicas) / `DP2xTP2` (at `512K`), or `--comm-backend native` for native RoCEv2 collectives on Mistral 5. For Docker Compose, run `docker compose --profile mistral5 up -d`.
+
 ### Engram RAM Residency & Low-RAM NVMe Tiered Cache
 
-For low-RAM hosts that cannot hold all `~203 GiB` of Engram tables in RAM, pack the raw `safetensors` tables once into a compact `188.83 GiB` `G2EP0001` archive (fusing each 256B INT8 weight + 8B FP16 scale into a single 264B row, halving NVMe reads per miss with 0-bit-diff AVX-512 dequantization):
+For low-RAM hosts that cannot hold all `~203 GiB` of Engram tables in RAM, pack the raw `safetensors` tables once into a compact `188.83 GiB` `G2EP0001` archive (fusing each 256B FP8 E4M3FN weight + 8B E8M0 scale into a single 264B row, halving NVMe reads per miss with 0-bit-diff AVX-512 dequantization):
 
 ```bash
 ./build/g2m_pack_engram \
@@ -250,7 +289,7 @@ Then append the flags matching your available host RAM to any launch preset abov
 
 | Available Host RAM | Recommended Flags | Behavior |
 | :--- | :--- | :--- |
-| **>= 512 GiB** (full RAM) | *(default)* `--engram-residency auto` | Auto-prewarms and 2 MiB-`mlock`s tables (keeps `32 GiB` reserve) with background `mincore()` rewarm watchdog. Run `./build/g2m_engram_keeper --ckpt ... --engram-meta ...` as a daemon for `0s` re-prewarm across restarts. |
+| **>= 512 GiB** (full RAM) | *(default)* `--engram-residency auto` | Auto-prewarms and 2 MiB-`mlock`s tables (accounting for `--prefix-cache-mb` plus `32 GiB` reserve; uses `MADV_DONTFORK` and overlapped teardown) with background `mincore()` rewarm watchdog. Run `./build/g2m_engram_keeper --ckpt ... --engram-meta ...` as a daemon for `0s` re-prewarm across restarts. |
 | **~128 GiB Engram budget** (NVMe sweet spot) | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 128 --engram-residency prewarm --engram-io-qd 0` | Automatically promotes full **L1** (`94.42 GiB`) into RAM and dedicates **`33.58 GiB`** (`127.7M` 264B rows) exclusively to **L14** (`MAP_SHARED` TinyLFU + cross-rank singleflight + `io_uring` `ReadFixed` `512 B` `O_DIRECT`). |
 | **16–64 GiB Engram budget** (small RAM) | `--engram-pack /mnt/nvme/dsv41_engram.g2ep --engram-cache-gb 64 --engram-residency off --engram-io-qd 0` | Adjust `--engram-cache-gb` (`16`–`64`) to fit free RAM; `--engram-io-qd 0` auto-aligns per-rank queue depth to the NVMe device `nr_requests` (e.g. `256`). |
 
@@ -262,18 +301,32 @@ Then append the flags matching your available host RAM to any launch preset abov
 | **128 GiB NVMe** (`L1` RAM + `L14` `33.6G` `O_DIRECT`) | **`135.6`** (`99.6%`) / **`2,196.4 tok/s`** | `3.46K` → `10.8K` (light warmup)* → **`32.5K`** (`102.1%`) | **`169.3`** (`100.4%`) / **`1,707.7`** (`94.3%`) | `PPL 1.656315` (`+0.000052`), 4c 1M `C64` HBM `+0 B` (`1.53 GiB` free) |
 | **64 GiB NVMe** (full-cold `O_DIRECT`) | **`125.8`** (`92.4%`) / **`1,305.7 tok/s`** | `1.88K` → — → **`32.2K`** (`101.4%`) | — | `0` I/O errors, `0` timeouts |
 
-> *In the 8-card HTTP E2E run, `10.8K tok/s` used only `62.6K` warmup tokens before feeding a brand-new unseen `32K` prompt; in CPU-only `bench_engram_io` after a `6M`-token warmup (`8` ranks `SP8`, `O_DIRECT`), unseen `32K` reached `40.7K tok/s` (`41.93 MiB` disk read). Cross-rank singleflight eliminates `4×` duplicate TP4 NVMe reads (`1.00×` actual I/O). `/health` and `/metrics` expose `resident_ratio`, cache hit rate, `sf_coalesced`, and `io_uring` counters. See [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md) for the full methodology and breakdown.
+> *In the 8-card HTTP E2E run, `10.8K tok/s` used only `62.6K` warmup tokens before feeding a brand-new unseen `32K` prompt; in CPU-only `bench_engram_io` after a `6M`-token warmup (`8` ranks `SP8`, `O_DIRECT`), unseen `32K` reached `40.7K tok/s` (`41.93 MiB` disk read). Cross-rank singleflight eliminates `4×` duplicate TP4 NVMe reads (`1.00×` actual I/O). `/health` and `/metrics` expose `resident_ratio`, `other_claim_bytes`, `headroom_insufficient`, cache hit rate, `sf_coalesced`, and `io_uring` counters. See [`docs/engram_residency_nvme_empirical_report.md`](docs/engram_residency_nvme_empirical_report.md) for the full methodology and breakdown.
 
-### OpenAI-Compatible API Examples
+
+### OpenAI-Compatible API Examples & Sampling Defaults
+
+Both `DeepSeek-V4.1-Flash` and `Mistral 5` default to **`temperature = 1.0`, `top_p = 1.0`** when omitted in requests (matching the OpenAI API and preventing greedy repetition loops on DeepSeek-V4.1). Operators can override server-wide defaults with `G2M_DEFAULT_TEMPERATURE` and `G2M_DEFAULT_TOP_P`, and clients can pass `temperature`, `top_p`, `top_k`, `min_p` (`[0, 1]`), `repetition_penalty` (or its `repeat_penalty` alias, with `repetition_penalty` taking precedence), `presence_penalty`, `frequency_penalty`, and `seed`. Pass explicit `"temperature": 0.0` for deterministic greedy benchmarks.
 
 ```bash
-# Text chat completion
+# Interactive text chat completion (omitting temperature uses default 1.0, top_p 1.0)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "DeepSeek-V4.1-Flash",
     "messages": [{"role": "user", "content": "Summarize how static command buffers avoid runtime compilation."}],
     "max_tokens": 128,
+    "min_p": 0.05,
+    "repeat_penalty": 1.05
+  }'
+
+# Deterministic greedy request (explicit temperature: 0.0 for benchmarks / evals)
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "DeepSeek-V4.1-Flash",
+    "messages": [{"role": "user", "content": "Compute 17 * 23."}],
+    "max_tokens": 64,
     "temperature": 0.0
   }'
 
@@ -297,7 +350,7 @@ curl -s http://127.0.0.1:8080/health | jq '{status, topology, itl, roce}'
 curl -s http://127.0.0.1:8080/metrics | head -n 20
 ```
 
-For systemd service templates, see [`deploy/README.md`](deploy/README.md). For advanced options, internal module boundaries, verification commands, and adding new model backends, see [`docs/architecture.md`](docs/architecture.md).
+For systemd service templates, see [`deploy/README.md`](deploy/README.md). For the complete `g2m_server` CLI flag reference, internal module boundaries, verification commands, and adding new model backends, see [`docs/architecture.md`](docs/architecture.md#6-complete-g2m_server-cli-reference).
 
 ---
 
@@ -325,7 +378,7 @@ On the operations side, `/health` and Prometheus `/metrics` report per-rank HBM,
 
 ### Model-Agnostic Foundation and Adding New Models
 
-Although `DeepSeek-V4.1-Flash` is the first production backend, GaudiRun is built as a reusable multi-model Gaudi2 inference foundation rather than a one-off hardcoded engine. Its core libraries (`g2m_runtime`, `g2m_serving`, and `g2m_text`) are verified by a standalone link-isolation binary to contain `0` model-specific symbols. Any new MoE or dense model can plug in by implementing [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) and its layer execution plans, inheriting the rest of the stack out of the box:
+Although `DeepSeek-V4.1-Flash` is the flagship production backend, GaudiRun V2 is built as a reusable multi-model Gaudi2 inference foundation. Its six core static libraries (`libg2m_runtime.a`, `libg2m_ops.a`, `libg2m_serving.a`, `libg2m_vision.a`, `libg2m_text.a`, and `libg2m_server_frontend.a`) are verified by `tools/check_layer_isolation.py` to contain `0` model-specific symbols (`dsv41`, `engram`, or `mistral5`). In addition to `DeepSeek-V4.1-Flash` (`--arch dsv41`), the unified `g2m_server` binary ships a production **`Mistral 5` / `NemoChonk-Nano-95B-A7B-Preview`** backend (`--arch mistral5`) supporting `TP4` / `DP4` / `DP2xTP2` serving, on-HPU Pixtral Vision, and `256K` Needle (`3/3` at `64K` & `256K`). `/v1/models` exposes Olla/Nest-compatible capability metadata (`max_model_len`, `default_max_tokens`, `supports_vision`, `input_modalities`, `output_modalities`, `supports_prompt_caching`, `supports_function_calling`, `supports_reasoning`, `thinking_levels`, `supports_speculative_decoding`, and sampling defaults). Any new MoE or dense model can plug in by implementing [`include/g2m/model_backend.hpp`](include/g2m/model_backend.hpp) and its layer execution plans, inheriting the rest of the stack out of the box:
 
 - Direct-SCAL static command buffers and 4-card / 8-card multi-card collectives.
 - Paged KV pool, host-RAM offload, and in-RAM plus persistent NVMe prefix caching.

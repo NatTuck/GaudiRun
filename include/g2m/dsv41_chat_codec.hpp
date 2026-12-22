@@ -141,6 +141,20 @@ inline std::string encode_arguments_to_dsml(const ojson& raw_arguments) {
     return out;
 }
 
+inline std::string json_str_or(const ojson& obj, const char* key, const char* def = "") {
+    if (obj.is_object() && obj.contains(key) && obj[key].is_string()) {
+        return obj[key].get<std::string>();
+    }
+    return std::string(def);
+}
+
+inline bool json_bool_or(const ojson& obj, const char* key, bool def = false) {
+    if (obj.is_object() && obj.contains(key) && obj[key].is_boolean()) {
+        return obj[key].get<bool>();
+    }
+    return def;
+}
+
 inline std::string extract_text_from_content(const ojson& content) {
     if (content.is_null()) return {};
     if (content.is_string()) return content.get<std::string>();
@@ -149,7 +163,7 @@ inline std::string extract_text_from_content(const ojson& content) {
         bool first = true;
         for (const auto& b : content) {
             if (!b.is_object()) continue;
-            const std::string t = b.value("type", std::string{});
+            const std::string t = json_str_or(b, "type");
             if (t == "text" && b.contains("text") && b["text"].is_string()) {
                 if (!first) out += "\n\n";
                 first = false;
@@ -165,7 +179,7 @@ inline bool messages_have_tool_history(const ojson& messages) {
     if (!messages.is_array()) return false;
     for (const auto& m : messages) {
         if (!m.is_object()) continue;
-        const std::string r = m.value("role", std::string{});
+        const std::string r = json_str_or(m, "role");
         if (r == "tool") return true;
         if (r == "assistant" && m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty())
             return true;
@@ -205,7 +219,7 @@ struct VlEncodedChat {
 };
 
 inline bool parse_vl_media_block(const ojson& b, VlMediaItem& item, std::string& err) {
-    const std::string bt = b.value("type", std::string{});
+    const std::string bt = json_str_or(b, "type");
     auto str_or = [](const ojson& obj, const char* key, const char* def_val) -> std::string {
         if (obj.contains(key) && obj[key].is_string()) {
             const std::string v = obj[key].get<std::string>();
@@ -359,7 +373,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
         for (const auto& raw_m : messages_in) {
             if (!raw_m.is_object()) continue;
             ojson m = raw_m;
-            if (m.value("role", std::string{}) == "developer") m["role"] = "system";
+            if (json_str_or(m, "role") == "developer") m["role"] = "system";
             norm.push_back(std::move(m));
         }
     }
@@ -367,9 +381,9 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     const bool has_top_tools = (top_level_tools && top_level_tools->is_array() && !top_level_tools->empty());
     const bool has_top_rf = (top_level_response_format && top_level_response_format->is_object() &&
                              !top_level_response_format->empty() &&
-                             top_level_response_format->value("type", std::string{}) != "text");
+                             json_str_or(*top_level_response_format, "type") != "text");
     if (has_top_tools || has_top_rf) {
-        if (norm.empty() || norm[0].value("role", std::string{}) != "system") {
+        if (norm.empty() || json_str_or(norm[0], "role") != "system") {
             ojson sys_msg = ojson::object();
             sys_msg["role"] = "system";
             sys_msg["content"] = "";
@@ -387,17 +401,17 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     std::vector<ojson> merged;
     merged.reserve(norm.size());
     for (auto& msg : norm) {
-        const std::string role = msg.value("role", std::string{"user"});
+        const std::string role = json_str_or(msg, "role", "user");
         if (role == "tool") {
             ojson tool_block = ojson::object();
             tool_block["type"] = "tool_result";
-            tool_block["tool_use_id"] = msg.value("tool_call_id", std::string{});
+            tool_block["tool_use_id"] = json_str_or(msg, "tool_call_id");
             if (msg.contains("content") && !msg["content"].is_null()) {
                 tool_block["content"] = msg["content"];
             } else {
                 tool_block["content"] = "";
             }
-            if (!merged.empty() && merged.back().value("role", std::string{}) == "user" &&
+            if (!merged.empty() && json_str_or(merged.back(), "role") == "user" &&
                 merged.back().contains("content_blocks") && merged.back()["content_blocks"].is_array()) {
                 merged.back()["content_blocks"].push_back(std::move(tool_block));
             } else {
@@ -420,7 +434,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                                  : std::string{};
                 blocks.push_back(std::move(tb));
             }
-            if (!merged.empty() && merged.back().value("role", std::string{}) == "user" &&
+            if (!merged.empty() && json_str_or(merged.back(), "role") == "user" &&
                 merged.back().contains("content_blocks") && merged.back()["content_blocks"].is_array() &&
                 (!merged.back().contains("task") || merged.back()["task"].is_null())) {
                 for (auto& b : blocks) merged.back()["content_blocks"].push_back(std::move(b));
@@ -437,7 +451,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     {
         std::unordered_map<std::string, int> last_tc_order;
         for (auto& msg : merged) {
-            const std::string role = msg.value("role", std::string{});
+            const std::string role = json_str_or(msg, "role");
             if (role == "assistant" && msg.contains("tool_calls") && msg["tool_calls"].is_array() &&
                 !msg["tool_calls"].empty()) {
                 last_tc_order.clear();
@@ -459,21 +473,21 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                 auto& cbs = msg["content_blocks"];
                 std::vector<ojson> tool_blocks;
                 for (const auto& b : cbs) {
-                    if (b.is_object() && b.value("type", std::string{}) == "tool_result") {
+                    if (b.is_object() && json_str_or(b, "type") == "tool_result") {
                         tool_blocks.push_back(b);
                     }
                 }
                 if (tool_blocks.size() > 1) {
                     std::stable_sort(tool_blocks.begin(), tool_blocks.end(), [&](const ojson& a, const ojson& b) {
-                        const auto ita = last_tc_order.find(a.value("tool_use_id", std::string{}));
-                        const auto itb = last_tc_order.find(b.value("tool_use_id", std::string{}));
+                        const auto ita = last_tc_order.find(json_str_or(a, "tool_use_id"));
+                        const auto itb = last_tc_order.find(json_str_or(b, "tool_use_id"));
                         const int oa = (ita != last_tc_order.end()) ? ita->second : 0;
                         const int ob = (itb != last_tc_order.end()) ? itb->second : 0;
                         return oa < ob;
                     });
                     size_t ti = 0;
                     for (auto& b : cbs) {
-                        if (b.is_object() && b.value("type", std::string{}) == "tool_result") {
+                        if (b.is_object() && json_str_or(b, "type") == "tool_result") {
                             b = std::move(tool_blocks[ti++]);
                         }
                     }
@@ -495,7 +509,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
     const size_t n = merged.size();
     int last_user_idx = -1;
     for (int i = int(n) - 1; i >= 0; --i) {
-        const std::string r = merged[size_t(i)].value("role", std::string{"user"});
+        const std::string r = json_str_or(merged[size_t(i)], "role", "user");
         if (r == "user" || (r == "system" && i > 0)) {
             last_user_idx = i;
             break;
@@ -513,7 +527,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
 
     for (size_t i = 0; i < n; ++i) {
         const auto& m = merged[i];
-        const std::string role = m.value("role", std::string{"user"});
+        const std::string role = json_str_or(m, "role", "user");
 
         std::string effort_prefix;
         if (i == 0 && opt.enable_thinking && opt.has_ds_sys) {
@@ -553,9 +567,9 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                     if (!b.is_object()) continue;
                     if (!first) out += "\n\n";
                     first = false;
-                    const std::string bt = b.value("type", std::string{});
+                    const std::string bt = json_str_or(b, "type");
                     if (bt == "text") {
-                        const std::string t = b.value("text", std::string{});
+                        const std::string t = json_str_or(b, "text");
                         if (!check_no_img_tok(t, "user text block")) return {};
                         out += t;
                     } else if (vl_out && (bt == "image_url" || bt == "image" || bt == "video_url")) {
@@ -575,9 +589,9 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                                     if (!sub.is_object()) continue;
                                     if (!tf) out += "\n\n";
                                     tf = false;
-                                    const std::string sbt = sub.value("type", std::string{});
+                                    const std::string sbt = json_str_or(sub, "type");
                                     if (sbt == "text") {
-                                        const std::string st = sub.value("text", std::string{});
+                                        const std::string st = json_str_or(sub, "text");
                                         if (!check_no_img_tok(st, "tool_result text block")) return {};
                                         out += st;
                                     } else if (vl_out && (sbt == "image_url" || sbt == "image" || sbt == "video_url")) {
@@ -585,7 +599,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                                         if (!parse_vl_media_block(sub, mi, vl_out->error)) return {};
                                         emit_media(std::move(mi));
                                     } else {
-                                        out += "[Unsupported " + sub.value("type", std::string{"block"}) + "]";
+                                        out += "[Unsupported " + json_str_or(sub, "type", "block") + "]";
                                     }
                                 }
                             }
@@ -641,7 +655,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                         if (fn.contains("arguments")) tc_args = fn["arguments"];
                     } else if (tc.contains("custom") && tc["custom"].is_object()) {
                         const auto& cu = tc["custom"];
-                        tc_name = cu.value("name", std::string{});
+                        tc_name = json_str_or(cu, "name");
                         if (cu.contains("input")) {
                             tc_args = ojson::object();
                             tc_args["input"] = cu["input"];
@@ -667,7 +681,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                 }
             }
 
-            const bool wo_eos = m.value("wo_eos", false);
+            const bool wo_eos = json_bool_or(m, "wo_eos", false);
             out += thinking_part;
             out += summary_content;
             out += tc_content;
@@ -690,7 +704,7 @@ inline std::string encode_dsv41_chat_impl(const ojson& messages_in,
                 out += "\n\n[Instruction: Invoke at most ONE tool in this turn.]";
             }
         }
-        const std::string next_role = is_last ? std::string{} : merged[i + 1].value("role", std::string{});
+        const std::string next_role = is_last ? std::string{} : json_str_or(merged[i + 1], "role");
         const bool next_is_asst_or_rem = (next_role == "assistant" || next_role == "latest_reminder");
         if ((is_last || next_is_asst_or_rem) && (role == "user" || (role == "system" && i > 0))) {
             out += a_tag;
@@ -861,14 +875,7 @@ struct ParsedCompletion {
 };
 
 // Back off split point so we never slice in the middle of a UTF-8 multi-byte character.
-inline size_t utf8_safe_prefix_len(std::string_view s, size_t max_len) {
-    if (max_len >= s.size()) return s.size();
-    size_t n = max_len;
-    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
-        --n;
-    }
-    return n;
-}
+using g2m::tool_format::utf8_safe_prefix_len;
 
 // Append RFC-8259 JSON-escaped string content (without outer quotes), replacing invalid UTF-8 with U+FFFD.
 inline void append_json_string_content(std::string& out, std::string_view s) {

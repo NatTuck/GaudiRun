@@ -1,0 +1,32 @@
+[
+  {"name": "m5_vis_patch_128",   "M": 128, "K": 640,  "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_patch_256",   "M": 256, "K": 640,  "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_qkv_128",     "M": 128, "K": 2048, "N": 6144,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_qkv_256",     "M": 256, "K": 2048, "N": 6144,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_wo_128",      "M": 128, "K": 2048, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_wo_256",      "M": 256, "K": 2048, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_w13_128",     "M": 128, "K": 2048, "N": 12288, "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_w13_256",     "M": 256, "K": 2048, "N": 12288, "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_w2_128",      "M": 128, "K": 6144, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_w2_256",      "M": 256, "K": 6144, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_merge_64",    "M": 64,  "K": 8192, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_merge_256",   "M": 256, "K": 8192, "N": 2048,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_adin_64",     "M": 64,  "K": 2048, "N": 3072,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_adin_256",    "M": 256, "K": 2048, "N": 3072,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_adout_64",    "M": 64,  "K": 3072, "N": 3072,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+  {"name": "m5_vis_adout_256",   "M": 256, "K": 3072, "N": 3072,  "a": "BF16", "b": "BF16", "out": "BF16", "tb": true},
+
+  {"name": "m5_vis_qk_128_128",  "M": 128, "K": 128,  "N": 128,   "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_128_128",  "M": 128, "K": 128,  "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false},
+
+  {"name": "m5_vis_qk_256_256",  "M": 256, "K": 128,  "N": 256,   "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_256_256",  "M": 256, "K": 256,  "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false},
+  {"name": "m5_vis_qk_256_512",  "M": 256, "K": 128,  "N": 512,   "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_256_512",  "M": 256, "K": 512,  "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false},
+  {"name": "m5_vis_qk_256_1024", "M": 256, "K": 128,  "N": 1024,  "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_256_1024", "M": 256, "K": 1024, "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false},
+  {"name": "m5_vis_qk_256_2048", "M": 256, "K": 128,  "N": 2048,  "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_256_2048", "M": 256, "K": 2048, "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false},
+  {"name": "m5_vis_qk_256_4096", "M": 256, "K": 128,  "N": 4096,  "a": "BF16", "b": "BF16", "out": "F32",  "tb": true},
+  {"name": "m5_vis_pv_256_4096", "M": 256, "K": 4096, "N": 128,   "a": "BF16", "b": "BF16", "out": "BF16", "tb": false}
+]
