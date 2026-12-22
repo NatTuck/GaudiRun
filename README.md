@@ -127,13 +127,15 @@ Under heavy parallel image bursts, host AVX-512 cores can saturate; deploy the s
 #### Option 1: Docker Compose (Recommended)
 
 ```bash
-docker compose build gaudirun
+# Pull prebuilt PyTorch-free slim images (1.57 GB / ~380 MB compressed), or build locally:
+# docker compose build gaudirun
+docker pull ghcr.io/radohead/gaudirun:v2.0.0
 
 # DeepSeek-V4.1-Flash: one-time MME capture (1 idle card) + weight packing
 mkdir -p ./mme_descs
 docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
   -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
-  gaudirun:latest capture /out 0
+  ghcr.io/radohead/gaudirun:v2.0.0 capture /out 0
 python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
 
 docker compose up -d                                                                     # text-only (:8080)

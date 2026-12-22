@@ -27,7 +27,7 @@ services:
       args:
         BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
         BUILD_VISION: "${BUILD_VISION:-0}"
-    image: gaudirun:latest
+    image: "${GAUDIRUN_IMAGE:-ghcr.io/radohead/gaudirun:v2.0.0}"
     container_name: gaudirun
     runtime: habana
     network_mode: host
@@ -108,7 +108,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: vision-sidecar
-    image: gaudirun-vision:latest
+    image: "${GAUDIRUN_VISION_IMAGE:-ghcr.io/radohead/gaudirun-vision:v2.0.0}"
     container_name: gaudirun-vision
     network_mode: host
     ipc: host
@@ -143,7 +143,7 @@ services:
       target: runtime
       args:
         BASE_IMAGE: "${BASE_IMAGE:-vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest}"
-    image: gaudirun:latest
+    image: "${GAUDIRUN_IMAGE:-ghcr.io/radohead/gaudirun:v2.0.0}"
     container_name: gaudirun-mistral5
     runtime: habana
     network_mode: host

@@ -123,13 +123,14 @@
 #### 方式一：Docker Compose（推荐）
 
 ```bash
-docker compose build gaudirun
+# 拉取无 PyTorch 精简预构建镜像（1.57 GB，压缩传输约 380 MB）；也可本地执行 docker compose build gaudirun
+docker pull ghcr.io/radohead/gaudirun:v2.0.0
 
 # DeepSeek-V4.1-Flash：每节点一次性捕获 MME（1 张空闲卡）并打包权重
 mkdir -p ./mme_descs
 docker run --rm --runtime=habana -e HABANA_VISIBLE_MODULES=0 \
   -v "$PWD/mme_descs:/out" --entrypoint /opt/gaudirun/bin/g2m_direct_tool \
-  gaudirun:latest capture /out 0
+  ghcr.io/radohead/gaudirun:v2.0.0 capture /out 0
 python3 tools/pack_dsv41_g2w.py --ckpt ./models/DeepSeek-V4.1-Flash --out-dir /dev/shm/g2m/dsv41_ep8
 
 docker compose up -d                                                                     # 纯文本（:8080）
