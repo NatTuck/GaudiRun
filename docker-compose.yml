@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# GaudiRun Docker Compose stack for 4x / 8x Intel Gaudi2 (HL-225).
+# GaudiRun Docker Compose stack for 1x-8x Intel Gaudi2 (HL-225).
 #
 # First-time host preparation (run once per Gaudi2 node):
 #   1) Capture SynapseAI 1.24.1 MME descriptors (~40 MiB, needs 1 idle Gaudi2 card):
@@ -15,6 +15,8 @@
 #        docker compose up -d
 #      Or launch with zero-HBM host-CPU image & video understanding:
 #        G2M_VISION_ENDPOINT=unix:///tmp/g2m_vision.sock docker compose --profile vision up -d
+#      Or launch Mistral 5 (zero MME capture required; set M5_MODULES=0 | 0,1 | 0,1,2,3):
+#        docker compose --profile mistral5 up -d
 
 services:
   gaudirun:
@@ -167,20 +169,19 @@ services:
     volumes:
       - "${HOST_MODELS_DIR:-./models}:/models:ro"
       - "${HOST_WEIGHTS_DIR:-/dev/shm/g2m}:/weights:ro"
-      - "${HOST_MME_DESCS_M5_DIR:-./mme_descs_m5}:/opt/gaudirun/mme_descs_m5:ro"
       - "${HOST_PREFIX_CACHE_DIR:-/var/cache/g2m}:/var/cache/g2m"
       - "/tmp:/tmp"
+    # Native host MME synthesis (zero Synapse capture needed).
+    # Set M5_MODULES=0 (1c), 0,1 (2c TP2), or 0,1,2,3 (4c TP4, or M5_PROFILE=throughput for DP4/DP2xTP2).
     command:
       - "--arch"
       - "mistral5"
       - "--modules"
       - "${M5_MODULES:-0,1,2,3}"
       - "--ckpt"
-      - "${M5_CKPT_DIR:-/models/Mistral-5-Nano}"
+      - "${M5_CKPT_DIR:-/models/NemoChonk-Nano-95B-A7B-Preview}"
       - "--weights"
       - "${M5_WEIGHTS_FILE:-/weights/mistral5_nano.g2w}"
-      - "--mme-desc"
-      - "/opt/gaudirun/mme_descs_m5"
       - "--scal-cfg"
       - "/opt/gaudirun/tools/scal-g2m.json"
       - "--tpc-dir"
@@ -190,15 +191,16 @@ services:
       - "--port"
       - "${M5_PORT:-8082}"
       - "--model-name"
-      - "${M5_MODEL_NAME:-Mistral-5-Nano}"
+      - "${M5_MODEL_NAME:-NemoChonk-Nano-95B-A7B-Preview}"
       - "--profile"
       - "${M5_PROFILE:-interactive}"
       - "--max-seq-len"
-      - "${M5_MAX_SEQ_LEN:-131072}"
+      - "${M5_MAX_SEQ_LEN:-262144}"
       - "--prefix-cache-mb"
       - "${M5_PREFIX_CACHE_MB:-16384}"
+      # Optional: set M5_VISION_ENDPOINT=hpu:///weights/vision/mistral5_vision.bin
       - "--vision-endpoint"
-      - "${M5_VISION_ENDPOINT:-hpu:///weights/vision/mistral5_vision.bin}"
+      - "${M5_VISION_ENDPOINT:-}"
       - "--shutdown-timeout-sec"
       - "30"
     restart: unless-stopped

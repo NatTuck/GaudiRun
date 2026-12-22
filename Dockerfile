@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# GaudiRun multi-stage container build for 4x / 8x Intel Gaudi2 (HL-225).
+# GaudiRun multi-stage container build for 1x-8x Intel Gaudi2 (HL-225).
 #
 # Targets:
 #   - runtime (default): Lean SynapseAI 1.24.1 container with compiled g2m_server,
@@ -19,6 +19,7 @@
 #       gaudirun:latest capture /out 0
 #   Because `docker build` has no /dev/accel HPU access, generate ./mme_descs once
 #   per Gaudi2 node and mount it read-only at /opt/gaudirun/mme_descs.
+#   (Mistral 5 synthesizes all 555 text + 40 vision MME templates on host — zero capture required.)
 
 ARG BASE_IMAGE=vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest
 ARG RUNTIME_IMAGE=${BASE_IMAGE}
