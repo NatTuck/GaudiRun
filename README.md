@@ -95,7 +95,7 @@ Naive masking inside fixed 6-token verification wastes static compute and slows 
 - **2-Card `TP2` (`262K`, best 2c interactive & prefill)**: `42.4 GiB` free, `62K` cold prefill `4.53K tok/s` (`13.7 s`, `64K 3/3` Needle), `C=1 192.8 E2E / 228.9 steady` (`13.9 ms` ITL, short-prompt), `C=8 438.3 / 519.0 steady`.
 - **4-Card (`TP4` 1M / `DP2xTP2` 512K / `DP4` 262K)**: `TP4` keeps `57.9 GiB` free, 64K prefill **`4.72K–7.48K tok/s`**, `64K/256K/1M 9/9` Needle, `C=1 160–163` multi-domain (`64K 178.9`, `1M 106.9`), `C=8 489.5`; `--profile throughput` hits `C=8 546–572` (`DP2xTP2`, 512K) or **`C=32 1,284–1,293 tok/s`** (`DP4`, 262K).
 
-> All `555` text + `40` Pixtral vision MME templates synthesize natively on host (zero Synapse capture). On-HPU Pixtral Vision passes `4/4` FP32 parity (`120.5 ms` TTFT) with a `1024 MiB` host-RAM LRU (`+0 B` extra HBM).
+> All `555` text + `40` Pixtral vision MME templates synthesize natively on host (zero Synapse capture). On-HPU Pixtral Vision uses `~3.3 GiB` HBM on Rank 0 for images (`4/4` FP32 parity, `120.5 ms` smoke TTFT, `1024 MiB` host-RAM LRU cache); `video_url` video and remote URLs use the optional CPU sidecar via `--vision-fallback-endpoint`.
 
 ---
 
@@ -195,7 +195,7 @@ Best parameters by card count:
 - **2-card `TP2` (`262K`, best 2c interactive & prefill)**: `--modules 0,1 --max-seq-len 262144`
 - **4-card `TP4` (`1M`, best long-context)**: `--modules 0,1,2,3 --max-seq-len 1048576`
 - **4-card throughput**: add `--profile throughput` (auto-picks `DP4` at `262K` or `DP2xTP2` at `512K`)
-- **Optional**: add `--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` for on-HPU vision, or `--comm-backend native` for native RoCEv2 collectives.
+- **Optional**: add `--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` for on-HPU images (`~3.3 GiB` HBM on Rank 0; pair with `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock` for video/remote URLs), or `--comm-backend native` for native RoCEv2 collectives.
 
 ### Engram RAM Residency & Low-RAM NVMe Tiering
 

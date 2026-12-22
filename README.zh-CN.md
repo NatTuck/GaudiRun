@@ -91,7 +91,7 @@
 - **2 卡 `TP2`（`262K`，最佳双卡交互与预填）**：余 `42.4 GiB`，62K 冷预填 `4.53K tok/s`（`13.7 秒`，64K `3/3` 捞针），`C=1 192.8 E2E / 228.9 稳态`（`13.9 ms` ITL，短提示套件），`C=8 438.3 / 519.0 稳态`。
 - **4 卡（`TP4` 1M / `DP2×TP2` 512K / `DP4` 262K）**：`TP4` 余 `57.9 GiB`，64K 冷预填 **`4.72K~7.48K tok/s`**，`64K/256K/1M 9/9` 捞针，`C=1 160~163`（多域均值，`64K 178.9`、`1M 106.9`），`C=8 489.5`；`--profile throughput` 可达 `DP2×TP2` `C=8 546~572`（512K）或 **`DP4` `C=32 1,284~1,293 tok/s`**（262K）。
 
-> 全部 `555` 个文本 + `40` 个 Pixtral 视觉 MME 模板均由主机端原生合成，**零 Synapse 捕获**。HPU 原生 Pixtral 视觉 FP32 对照 `4/4`（首字 `120.5 ms`），默认配备 `1024 MiB` 宿主机 LRU 缓存（`+0 B` 额外 HBM）。
+> 全部 `555` 个文本 + `40` 个 Pixtral 视觉 MME 模板均由主机端原生合成，**零 Synapse 捕获**。HPU 原生 Pixtral 视觉占 Rank 0 约 `3.3 GiB` HBM（支持图片，FP32 对照 `4/4`，冒烟首字 `120.5 ms`，`1024 MiB` 宿主机 LRU）；视频 `video_url` 与远端图床需配合 `--vision-fallback-endpoint` 走 CPU 侧车。
 
 ---
 
@@ -189,7 +189,7 @@ python3 tools/extract_mistral5_vision.py --ckpt /mnt/models/NemoChonk-Nano-95B-A
 - **2 卡 `TP2`（`262K`，最佳双卡交互与预填）**：`--modules 0,1 --max-seq-len 262144`
 - **4 卡 `TP4`（`1M`，最佳长文）**：`--modules 0,1,2,3 --max-seq-len 1048576`
 - **4 卡高吞吐**：追加 `--profile throughput`（`262K` 自动选 `DP4`，`512K` 自动选 `DP2×TP2`）
-- **可选能力**：`--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` 开启 HPU 看图；`--comm-backend native` 切换原生 RoCEv2。
+- **可选能力**：`--vision-endpoint hpu:///dev/shm/g2m/vision/mistral5_vision.bin` 开启 HPU 原生看图（Rank 0 约 `3.3 GiB` HBM；视频需配 `--vision-fallback-endpoint unix:///tmp/g2m_vision.sock` 走 CPU 侧车）；`--comm-backend native` 切换原生 RoCEv2。
 
 ### Engram 内存驻留与小内存 NVMe 分级缓存
 

@@ -126,6 +126,6 @@
   <text x="956.0" y="422.0" text-anchor="middle" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700">4c TP4 · 256K</text>
   <text x="956.0" y="436.0" text-anchor="middle" fill="#6E7781" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">9/9 Needle (1M)</text>
   <rect x="542.0" y="446.0" width="480.0" height="54.0" rx="7.0" fill="#DAFBE1" stroke="#82D898"/>
-  <text x="554.0" y="467.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2"><tspan fill="#116329" font-weight="700">On-HPU Pixtral Vision:</tspan><tspan fill="#1F2328" font-weight="600">  4/4 FP32 · 120.5 ms TTFT · 1 GiB LRU (+0 B HBM)</tspan></text>
+  <text x="554.0" y="467.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2"><tspan fill="#116329" font-weight="700">On-HPU Pixtral (Img):</tspan><tspan fill="#1F2328" font-weight="600">  ~3.3 GiB R0 · 4/4 FP32 · 120.5 ms · 1 GiB RAM LRU</tspan></text>
   <text x="554.0" y="486.0" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">Zero Synapse MME capture (555 text + 40 vision native) · Native RoCEv2 · PPL 4.29–4.30</text>
 </svg>
