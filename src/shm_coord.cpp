@@ -1,5 +1,6 @@
 #include "g2m/shm_coord.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace g2m {
 
@@ -137,6 +139,56 @@ void ShmCoord::broadcast_hccl_uid_group(int group_id, int local_rank, hcclUnique
     barrier();
 }
 
+void ShmCoord::oob_allgather(int rank, const void* send_buf, void* recv_buf, size_t bytes) {
+    if (rank < 0 || rank >= world_size_) {
+        throw std::invalid_argument("ShmCoord::oob_allgather: rank out of range");
+    }
+    if (bytes == 0) return;
+    if (world_size_ <= 1) {
+        if (send_buf != recv_buf && send_buf != nullptr && recv_buf != nullptr) {
+            std::memcpy(recv_buf, send_buf, bytes);
+        }
+        return;
+    }
+    if (send_buf == nullptr || recv_buf == nullptr) {
+        throw std::invalid_argument("ShmCoord::oob_allgather: null buffer");
+    }
+    constexpr size_t kSlotBytes = sizeof(board_->oob_slots[0]);
+    static_assert(kSlotBytes == 1024, "oob_slots slot width must be 1024 bytes");
+    const uint8_t* src = static_cast<const uint8_t*>(send_buf);
+    uint8_t* dst = static_cast<uint8_t*>(recv_buf);
+    for (size_t off = 0; off < bytes; off += kSlotBytes) {
+        const size_t chunk = std::min(kSlotBytes, bytes - off);
+        std::memcpy(board_->oob_slots[rank], src + off, chunk);
+        barrier();
+        for (int r = 0; r < world_size_; ++r) {
+            std::memcpy(dst + size_t(r) * bytes + off, board_->oob_slots[r], chunk);
+        }
+        barrier();
+    }
+}
+
+void ShmCoord::bcast_i32(int rank, int32_t* data, size_t count) {
+    if (world_size_ <= 1 || count == 0u) return;
+    if (rank < 0 || rank >= world_size_) {
+        throw std::invalid_argument("ShmCoord::bcast_i32: rank out of range");
+    }
+    if (data == nullptr) {
+        throw std::invalid_argument("ShmCoord::bcast_i32: null buffer");
+    }
+    if (count > 128u) {
+        throw std::invalid_argument("ShmCoord::bcast_i32: count exceeds 128");
+    }
+    const uint32_t bank = local_sense_ & 1u;
+    if (rank == 0) {
+        std::memcpy(board_->bcast_i32_banks[bank], data, count * sizeof(int32_t));
+    }
+    barrier();
+    if (rank != 0) {
+        std::memcpy(data, board_->bcast_i32_banks[bank], count * sizeof(int32_t));
+    }
+}
+
 int run_multi_rank(const std::vector<int>& modules,
                    const std::string& shm_name,
                    const std::function<int(int rank, int world_size, int module_id, const std::string& shm_name)>& worker_fn) {
@@ -163,23 +215,52 @@ int run_multi_rank(const std::vector<int>& modules,
             throw std::runtime_error(std::string("run_multi_rank: fork failed: ") + std::strerror(errno));
         }
         if (pid == 0) {
-            // Pin each rank to a module-disjoint CPU slice so two 4-card groups (0..3 on NUMA0, 4..7 on NUMA1)
-            // never contend on the same host cores when running simultaneously on an 8-card host.
-            const long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-            if (ncpus >= 64 && modules[r] >= 0) {
-                cpu_set_t set;
-                CPU_ZERO(&set);
-                const long per_mod = ncpus / 8;
-                const long start = (long(modules[r]) % 8) * per_mod;
-                for (long c = start; c < start + std::min<long>(per_mod, 8); ++c) CPU_SET(c, &set);
-                (void)sched_setaffinity(0, sizeof(set), &set);
-            } else if (ncpus >= world_size * 2) {
-                cpu_set_t set;
-                CPU_ZERO(&set);
-                const long per_rank = ncpus / world_size;
-                const long start = r * per_rank;
-                for (long c = start; c < start + std::min<long>(per_rank, 8); ++c) CPU_SET(c, &set);
-                (void)sched_setaffinity(0, sizeof(set), &set);
+            // P2-A: Pin each rank to a module-disjoint CPU slice taken from the CPUs this process is
+            // ACTUALLY allowed to run on (respects cgroup cpusets / numactl --physcpubind masks), so
+            // two 4-card groups (0..3 on NUMA0, 4..7 on NUMA1) never contend on the same host cores.
+            cpu_set_t inherited;
+            CPU_ZERO(&inherited);
+            if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0) {
+                std::fprintf(stderr, "[shm_coord] rank %d mod %d sched_getaffinity failed: %s (keeping inherited mask)\n",
+                             r, modules[r], std::strerror(errno));
+                std::fflush(stderr);
+            } else {
+                std::vector<int> avail;
+                avail.reserve(size_t(CPU_SETSIZE));
+                for (int c = 0; c < CPU_SETSIZE; ++c) {
+                    if (CPU_ISSET(c, &inherited)) avail.push_back(c);
+                }
+                if (avail.size() >= size_t(world_size)) {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (avail.size() >= 64u && modules[r] >= 0) {
+                        // Full/unrestricted host: keep 8 modules disjoint (m0..m3 vs m4..m7).
+                        const size_t per_mod = avail.size() / 8u;
+                        const size_t start = size_t(modules[r] % 8) * per_mod;
+                        const size_t count = std::min<size_t>(per_mod, 8u);
+                        for (size_t i = 0; i < count && start + i < avail.size(); ++i)
+                            CPU_SET(avail[start + i], &set);
+                    } else if (avail.size() >= 16u && world_size <= 4 && modules[r] >= 0) {
+                        // Restricted 4-card mask (e.g. numactl --physcpubind=0-31, avail.size() == 32):
+                        // partition by modules[r] % 4 so both TP4 (m0..m3) and DP2xTP2 (m0,m1 + m2,m3) get 4 disjoint slices.
+                        const size_t per_mod = avail.size() / 4u;
+                        const size_t start = size_t(modules[r] % 4) * per_mod;
+                        const size_t count = std::min<size_t>(per_mod, 8u);
+                        for (size_t i = 0; i < count && start + i < avail.size(); ++i)
+                            CPU_SET(avail[start + i], &set);
+                    } else {
+                        const size_t per_rank = avail.size() / size_t(world_size);
+                        const size_t start = size_t(r) * per_rank;
+                        const size_t count = std::min<size_t>(per_rank, 8u);
+                        for (size_t i = 0; i < count && start + i < avail.size(); ++i)
+                            CPU_SET(avail[start + i], &set);
+                    }
+                    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+                        std::fprintf(stderr, "[shm_coord] rank %d mod %d sched_setaffinity failed: %s\n",
+                                     r, modules[r], std::strerror(errno));
+                        std::fflush(stderr);
+                    }
+                }
             }
             int rc = 1;
             try {

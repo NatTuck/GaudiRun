@@ -47,26 +47,6 @@ std::filesystem::path executable_dir() {
     return (!ec && !exe.empty()) ? exe.parent_path() : std::filesystem::path{};
 }
 
-std::string resolve_tpc_obj_dir(const std::string& explicit_dir) {
-    if (!explicit_dir.empty()) return explicit_dir;
-    std::vector<std::filesystem::path> cands;
-    const auto exe_dir = executable_dir();
-    if (!exe_dir.empty()) {
-        cands.push_back(exe_dir.parent_path() / "tpc");
-        cands.push_back(exe_dir / "tpc");
-    }
-    cands.emplace_back("tpc");
-    cands.emplace_back("build/tpc");
-    cands.emplace_back(G2M_TPC_OBJ_DIR);
-    for (const auto& dir : cands) {
-        std::error_code ec;
-        if (std::filesystem::exists(dir / "dsv41_argmax_gaudi2.o", ec)) {
-            return dir.string();
-        }
-    }
-    return std::string(G2M_TPC_OBJ_DIR);
-}
-
 std::filesystem::path resolve_tools_dir(const std::string& tpc_dir) {
     std::vector<std::filesystem::path> cands;
     if (!tpc_dir.empty()) {
@@ -883,7 +863,7 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
         if (const char* ep = std::getenv("G2M_EP4_LUT_PATH"); ep && *ep) {
             lut_path = ep;
         } else {
-            const auto tools_dir = resolve_tools_dir(resolve_tpc_obj_dir(cfg_.tpc_obj_dir));
+            const auto tools_dir = resolve_tools_dir(g2m::resolve_tpc_obj_dir(cfg_.tpc_obj_dir, "dsv41_argmax_gaudi2.o"));
             const std::string pe1 = cfg_.weight_dir + "/dsv41_" + ep_tag + "_eplb4.json";
             const std::string pe2 = (tools_dir / ("dsv41_" + ep_tag + "_eplb4.json")).string();
             const std::string p1 = cfg_.weight_dir + "/dsv41_" + ep_tag + "_placement.json";
@@ -1312,11 +1292,15 @@ Dsv41Engine::Dsv41Engine(const Dsv41Config& cfg,
     }
     idx_mirror_slot_ = kv_.index_mirror ? 0 : -1;
     host_kv_.init(dev_, rt_, kv_);
+    if (cfg_.host_kv_private_budget_bytes > 0) {
+        host_kv_.set_private_budget_bytes(cfg_.host_kv_private_budget_bytes);
+    }
     if (cfg_.rank == 0 && host_kv_.enabled()) {
-        std::printf("[dsv41] host_kv_offload ready: zc_pdma=%d zc_cidx=%d numa_workers=%d stage=16MiB cidx=8MiB thp_prealloc=%d(%.0fMiB)\n",
+        std::printf("[dsv41] host_kv_offload ready: zc_pdma=%d zc_cidx=%d numa_workers=%d stage=16MiB cidx=8MiB priv_budget=%.2fGiB thp_prealloc=%d(%.0fMiB)\n",
                     host_kv_.zero_copy_pdma_enabled() ? 1 : 0,
                     host_kv_.zero_copy_cidx_enabled() ? 1 : 0,
                     host_kv_.worker_thread_count(),
+                    double(host_kv_.host_private_budget_bytes()) / double(1ull << 30),
                     host_kv_.hugepage_prealloc_active() ? 1 : 0,
                     double(host_kv_.prealloc_planned_bytes()) / double(1ull << 20));
     }
@@ -1712,7 +1696,7 @@ void Dsv41Engine::trace_emit_c_idxs(uint32_t step_id, uint8_t phase, int layer_i
 }
 
 void Dsv41Engine::ensure_vl_kernels_and_mask() {
-    const std::string tpc_dir = resolve_tpc_obj_dir(cfg_.tpc_obj_dir);
+    const std::string tpc_dir = g2m::resolve_tpc_obj_dir(cfg_.tpc_obj_dir, "dsv41_argmax_gaudi2.o");
     if (!k_.route_gate_vl) {
         k_.route_gate_vl = rt_.load_tpc_elf(tpc_dir + "/dsv41_route_gate_vl_gaudi2.o");
     }
@@ -1842,7 +1826,7 @@ int Dsv41Engine::dp_bucket_index(int B_local) {
 }
 
 void Dsv41Engine::load_kernels() {
-    const std::string tpc_dir = resolve_tpc_obj_dir(cfg_.tpc_obj_dir);
+    const std::string tpc_dir = g2m::resolve_tpc_obj_dir(cfg_.tpc_obj_dir, "dsv41_argmax_gaudi2.o");
     auto ld = [&](const char* name) -> uint64_t {
         return rt_.load_tpc_elf(tpc_dir + "/" + name + ".o");
     };
@@ -1852,7 +1836,6 @@ void Dsv41Engine::load_kernels() {
     k_.mxfp8_swiglu = ld("dsv41_mxfp8_swiglu_gaudi2");
     k_.mxfp8_swiglu_b = ld("dsv41_mxfp8_swiglu_b_gaudi2");
     k_.mxfp8_deq = ld("dsv41_mxfp8_deq_bf16_gaudi2");
-    k_.mxfp8_deq_f8 = ld("dsv41_mxfp8_deq_f8_gaudi2");
     k_.mxfp8_deq_f8_pc = ld("dsv41_mxfp8_deq_f8_pc_gaudi2");
     k_.bf16_to_f8 = ld("dsv41_bf16_to_f8_gaudi2");
     k_.bf16_to_f8_hilo = ld("dsv41_bf16_to_f8_hilo_gaudi2");
@@ -1917,7 +1900,6 @@ void Dsv41Engine::load_kernels() {
     k_.c1_moe_pack = ld("dsv41_c1_moe_pack_gaudi2");
     k_.zb_moe_pack = ld("dsv41_zb_moe_pack_gaudi2");
     k_.c1_sram_tp4_pack = ld("dsv41_c1_sram_tp4_pack_gaudi2");
-    k_.moe_reduce_ovf = ld("dsv41_moe_reduce_ovf_gaudi2");
     k_.moe_mme_reduce_f8_ovf = ld("dsv41_moe_mme_reduce_f8_ovf_gaudi2");
     k_.embed_init = ld("dsv41_embed_init_gaudi2");
     k_.engram_gate = ld("dsv41_engram_gate_gaudi2");
@@ -3510,6 +3492,21 @@ void Dsv41Engine::kv_release(int slot) {
     }
 }
 
+void Dsv41Engine::kv_release_keep_reservation(int slot) {
+    const int saved_res = (kv_.paged_idx && slot >= 0 && slot < kv_.max_slots)
+                              ? kv_.idx_pool.allocator().reserved_pages_of(slot)
+                              : 0;
+    kv_release(slot);
+    if (kv_.paged_idx && saved_res > 0) {
+        (void)kv_.idx_pool.allocator_mut().reserve_pages(slot, saved_res);
+    }
+}
+
+int Dsv41Engine::kv_release_freed_admission_pages(int slot) const noexcept {
+    if (!kv_.paged_idx || slot < 0 || slot >= kv_.max_slots) return 0;
+    return kv_.idx_pool.allocator().freed_admission_pages_on_release(slot);
+}
+
 void Dsv41Engine::detach_host_kv_shared_blocks(int slot) {
     if (host_kv_.enabled()) {
         host_kv_.detach_shared_blocks(slot);
@@ -4355,6 +4352,17 @@ void Dsv41Engine::ensure_idx_mirror(int slot, int max_r1_rows) {
     idx_mirror_slot_ = slot;
 }
 
+bool Dsv41Engine::all_ranks_agree_and(bool local_val) const {
+    if (!comm_ || !comm_->coord() || cfg_.world_size <= 1) return local_val;
+    uint8_t my_v = local_val ? 1u : 0u;
+    uint8_t all_v[kMaxRanks]{};
+    comm_->coord()->oob_allgather(cfg_.rank, &my_v, all_v, 1u);
+    for (int r = 0; r < cfg_.world_size; ++r) {
+        if (all_v[r] == 0u) return false;
+    }
+    return true;
+}
+
 
 void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
     // Hard C<=8 (B_local<=1, TG<=48) freeze: NEVER swap or mutate LUT at low concurrency!
@@ -4369,9 +4377,10 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
     const int my_r = cfg_.rank;
     ShmCoord& coord = *comm_->coord();
     auto& board = coord.board();
+    auto* dyn_moe_cnt = reinterpret_cast<uint32_t (*)[40][64]>(board.model_scratch);
     for (int l = 0; l < 40; ++l) {
         for (int le = 0; le < e_loc; ++le) {
-            board.dyn_moe_cnt[my_r][l][le] = ep8_dyn_win_cnt_[size_t(l)][size_t(le)];
+            dyn_moe_cnt[my_r][l][le] = ep8_dyn_win_cnt_[size_t(l)][size_t(le)];
             ep8_dyn_win_cnt_[size_t(l)][size_t(le)] = 0u;
         }
     }
@@ -4404,7 +4413,7 @@ void Dsv41Engine::maybe_rebalance_ep8_dyn_replicas(int B_local, int TG_ver) {
         for (int r = 0; r < 8; ++r) {
             for (int le = 0; le < e_loc; ++le) {
                 const int ge = int(ep8_dyn_slot_ge_[size_t(r)][size_t(l)][size_t(le)]);
-                const uint32_t c = board.dyn_moe_cnt[r][l][le];
+                const uint32_t c = dyn_moe_cnt[r][l][le];
                 if (ge >= 0 && ge < 384 && c > 0u) {
                     step_cnt[size_t(ge)] += float(c) / float(n_steps);
                 }

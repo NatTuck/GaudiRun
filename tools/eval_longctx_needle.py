@@ -56,6 +56,8 @@ def main() -> int:
     ap.add_argument("--out", default="/tmp/p3_3_needle.json")
     ap.add_argument("--min-ctx", type=int, default=0, help="Skip needle cases shorter than this token count")
     ap.add_argument("--max-ctx", type=int, default=0, help="Skip needle cases longer than this token count (0=no limit)")
+    ap.add_argument("--max-tokens", type=int, default=64, help="Max completion tokens per needle probe")
+    ap.add_argument("--timeout", type=float, default=900.0, help="HTTP request timeout in seconds per case")
     args = ap.parse_args()
 
     _, models, _ = http_json(args.url, "/v1/models", timeout=30.0)
@@ -95,10 +97,10 @@ def main() -> int:
             {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 64,
+                "max_tokens": args.max_tokens,
                 "temperature": 0.0,
             },
-            timeout=900.0,
+            timeout=args.timeout,
         )
         ch = resp["choices"][0]
         text = ch["message"].get("content", "") or ""

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <set>
 #include <unordered_set>
@@ -408,7 +409,7 @@ ojson strip_non_structural_schema(const ojson& node, int depth = 0) {
 // GuidedVocabIndex
 // ============================================================================
 
-void GuidedVocabIndex::build(const Tokenizer& tok) {
+void GuidedVocabIndex::build(const Tokenizer& tok, int32_t eot_override, int32_t think_end_override) {
     const size_t V = tok.vocab_size();
     std::vector<std::string> tb(V);
     std::vector<uint8_t> sp(V, 0);
@@ -419,7 +420,9 @@ void GuidedVocabIndex::build(const Tokenizer& tok) {
             tb[i] = tok.token_bytes(id);
         }
     }
-    build_from_vocab(tb, sp, tok.eos_id(), tok.token_id("<|EOT|>"), tok.token_id("</think>"));
+    const int32_t eot_id = (eot_override >= 0) ? eot_override : tok.token_id("<|EOT|>");
+    const int32_t think_end_id = (think_end_override >= 0) ? think_end_override : tok.token_id("</think>");
+    build_from_vocab(tb, sp, tok.eos_id(), eot_id, think_end_id);
 }
 
 void GuidedVocabIndex::build_from_vocab(const std::vector<std::string>& token_bytes,
@@ -849,6 +852,174 @@ struct CompiledGuidedGrammar::Impl {
             }
         }
 
+        // 3b. allOf (unwrap single-branch $ref wrappers, merge compatible object schemas, or fail-closed)
+        if (sch.contains("allOf")) {
+            if (!sch["allOf"].is_array() || sch["allOf"].empty()) {
+                err_msg = "JSON schema 'allOf' must be a non-empty array";
+                return -1;
+            }
+            auto has_structural_kw = [](const ojson& obj) noexcept -> bool {
+                return obj.contains("type") || obj.contains("properties") || obj.contains("required") ||
+                       obj.contains("additionalProperties") || obj.contains("items") ||
+                       obj.contains("minItems") || obj.contains("maxItems") ||
+                       obj.contains("minLength") || obj.contains("maxLength") ||
+                       obj.contains("enum") || obj.contains("const") ||
+                       obj.contains("anyOf") || obj.contains("oneOf") ||
+                       obj.contains("allOf") || obj.contains("$ref") ||
+                       obj.contains("minimum") || obj.contains("maximum") ||
+                       obj.contains("exclusiveMinimum") || obj.contains("exclusiveMaximum") ||
+                       obj.contains("pattern") || obj.contains("multipleOf");
+            };
+            ojson sch_without_allof = sch;
+            sch_without_allof.erase("allOf");
+            const bool has_sibling = has_structural_kw(sch_without_allof);
+            if (!has_sibling && sch["allOf"].size() == 1) {
+                return compile_schema_node(sch["allOf"][0], root_doc, depth + 1, ref_memo, direct_refs, err_msg);
+            }
+
+            std::vector<ojson> branches;
+            std::unordered_set<std::string> seen_allof_refs = direct_refs;
+            std::function<bool(const ojson&, int)> collect_branches = [&](const ojson& node, int d) -> bool {
+                if (d > kMaxRefDepth) {
+                    err_msg = "JSON schema 'allOf' nesting/$ref depth exceeded limit (" + std::to_string(kMaxRefDepth) + ")";
+                    return false;
+                }
+                if (!node.is_object()) {
+                    err_msg = "JSON schema 'allOf' entries must be objects";
+                    return false;
+                }
+                if (node.contains("$ref") && node["$ref"].is_string()) {
+                    const std::string ref = node["$ref"].get<std::string>();
+                    if (seen_allof_refs.count(ref) != 0) {
+                        err_msg = "cyclic non-productive JSON schema $ref inside 'allOf': '" + ref + "'";
+                        return false;
+                    }
+                    const ojson* target = resolve_json_ref(root_doc, ref);
+                    if (!target || !target->is_object()) {
+                        err_msg = "unresolvable JSON schema $ref inside 'allOf': '" + ref + "'";
+                        return false;
+                    }
+                    seen_allof_refs.insert(ref);
+                    const bool ok = collect_branches(*target, d + 1);
+                    seen_allof_refs.erase(ref);
+                    if (!ok) return false;
+                    if (node.size() > 1) {
+                        ojson rem = node;
+                        rem.erase("$ref");
+                        // Ignore pure annotation siblings (description/title/default/examples) next to $ref.
+                        if (has_structural_kw(rem) && !collect_branches(rem, d + 1)) return false;
+                    }
+                    return true;
+                }
+                if (node.contains("allOf")) {
+                    if (!node["allOf"].is_array() || node["allOf"].empty()) {
+                        err_msg = "JSON schema 'allOf' must be a non-empty array";
+                        return false;
+                    }
+                    for (const auto& sub : node["allOf"]) {
+                        if (!collect_branches(sub, d + 1)) return false;
+                    }
+                    ojson rem = node;
+                    rem.erase("allOf");
+                    if (has_structural_kw(rem)) branches.push_back(std::move(rem));
+                    return true;
+                }
+                // Skip pure annotation/prose objects (e.g. {"description": "..."} in Draft-07 allOf $ref wrappers).
+                if (has_structural_kw(node)) {
+                    branches.push_back(node);
+                }
+                return true;
+            };
+
+            if (!collect_branches(sch, depth + 1)) return -1;
+            if (branches.empty()) {
+                err_msg = "JSON schema 'allOf' resolved to empty constraints";
+                return -1;
+            }
+            if (branches.size() == 1) {
+                return compile_schema_node(branches[0], root_doc, depth + 1, ref_memo, direct_refs, err_msg);
+            }
+
+            // Merge compatible object schemas; fail-closed on non-object or conflicting intersections.
+            ojson merged = ojson::object();
+            merged["type"] = "object";
+            ojson merged_props = ojson::object();
+            ojson merged_req = ojson::array();
+            std::set<std::string> req_seen;
+            bool ap_false = false;
+            bool has_ap_obj = false;
+            ojson ap_obj;
+
+            for (const auto& br : branches) {
+                if (br.contains("const") || br.contains("enum") || br.contains("anyOf") ||
+                    br.contains("oneOf") || br.contains("items") || br.contains("minItems") ||
+                    br.contains("maxItems") || br.contains("minLength") || br.contains("maxLength")) {
+                    err_msg = "JSON schema 'allOf' intersection of non-object subschemas is not supported";
+                    return -1;
+                }
+                if (br.contains("type")) {
+                    if (!br["type"].is_string() || br["type"].get<std::string>() != "object") {
+                        err_msg = "JSON schema 'allOf' intersection requires object subschemas";
+                        return -1;
+                    }
+                }
+                if (br.contains("properties")) {
+                    if (!br["properties"].is_object()) {
+                        err_msg = "JSON schema 'properties' must be an object";
+                        return -1;
+                    }
+                    for (auto pit = br["properties"].begin(); pit != br["properties"].end(); ++pit) {
+                        if (merged_props.contains(pit.key())) {
+                            if (merged_props[pit.key()] != pit.value()) {
+                                err_msg = "JSON schema 'allOf' has conflicting definitions for property '" + pit.key() + "'";
+                                return -1;
+                            }
+                        } else {
+                            merged_props[pit.key()] = pit.value();
+                        }
+                    }
+                }
+                if (br.contains("required")) {
+                    if (!br["required"].is_array()) {
+                        err_msg = "JSON schema 'required' must be an array of strings";
+                        return -1;
+                    }
+                    for (const auto& r : br["required"]) {
+                        if (!r.is_string()) {
+                            err_msg = "JSON schema 'required' items must be strings";
+                            return -1;
+                        }
+                        const std::string rs = r.get<std::string>();
+                        if (req_seen.insert(rs).second) merged_req.push_back(rs);
+                    }
+                }
+                if (br.contains("additionalProperties")) {
+                    const auto& ap = br["additionalProperties"];
+                    if (ap.is_boolean()) {
+                        if (!ap.get<bool>()) ap_false = true;
+                    } else if (ap.is_object()) {
+                        if (has_ap_obj && ap_obj != ap) {
+                            err_msg = "JSON schema 'allOf' has conflicting 'additionalProperties' schemas";
+                            return -1;
+                        }
+                        has_ap_obj = true;
+                        ap_obj = ap;
+                    } else {
+                        err_msg = "JSON schema 'additionalProperties' must be a boolean or object";
+                        return -1;
+                    }
+                }
+            }
+            if (!merged_props.empty()) merged["properties"] = std::move(merged_props);
+            if (!merged_req.empty()) merged["required"] = std::move(merged_req);
+            if (ap_false) {
+                merged["additionalProperties"] = false;
+            } else if (has_ap_obj) {
+                merged["additionalProperties"] = std::move(ap_obj);
+            }
+            return compile_schema_node(merged, root_doc, depth + 1, ref_memo, direct_refs, err_msg);
+        }
+
         // 4. type array e.g. ["string", "null"]
         if (sch.contains("type") && sch["type"].is_array()) {
             if (sch["type"].empty()) {
@@ -1127,7 +1298,11 @@ bool CompiledGuidedGrammar::compile(const GuidedRequestSpec& spec,
                 }
                 if (params_sch->contains("properties") && (*params_sch)["properties"].is_object()) {
                     for (auto it = (*params_sch)["properties"].begin(); it != (*params_sch)["properties"].end(); ++it) {
-                        if (int(td.params.size()) >= kMaxPropsPerObject) break;
+                        if (int(td.params.size()) >= kMaxPropsPerObject) {
+                            err_msg = "DSML tool '" + tname + "' parameters exceed maximum " +
+                                      std::to_string(kMaxPropsPerObject) + " properties";
+                            return false;
+                        }
                         DsmlToolParam tp;
                         tp.name = it.key();
                         tp.required = (req_set.count(tp.name) != 0);
@@ -1167,7 +1342,11 @@ bool CompiledGuidedGrammar::compile(const GuidedRequestSpec& spec,
                 }
                 for (const auto& rk : req_set) {
                     if (td.declared_param_names.count(rk) != 0) continue;
-                    if (int(td.params.size()) >= kMaxPropsPerObject) break;
+                    if (int(td.params.size()) >= kMaxPropsPerObject) {
+                        err_msg = "DSML tool '" + tname + "' required parameters exceed maximum " +
+                                  std::to_string(kMaxPropsPerObject) + " properties";
+                        return false;
+                    }
                     DsmlToolParam tp;
                     tp.name = rk;
                     tp.is_raw_string = true;

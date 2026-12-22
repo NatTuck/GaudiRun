@@ -32,7 +32,7 @@ struct DeviceInfo {
 // or module_id = -1 to acquire via HABANA_VISIBLE_MODULES / first available Gaudi2.
 class Device {
 public:
-    explicit Device(int module_id = -1);
+    explicit Device(int module_id = -1, bool init_hccl = true);
     DeviceInfo info() const;
     void synchronize() const;
     synDeviceId id() const;

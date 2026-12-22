@@ -1,10 +1,10 @@
 # DeepSeek-V4.1-Flash Engram RAM 驻留防退化 + 高性能 NVMe 分级存储实证报告
 
-- **分支 / 基线**：`feat/engram-residency-nvme`（worktree `D:/code/Guadi-dev-engram`，基于封板点 `e3b9a0f` `wave-p4-m5-vision-prefix-profiles-sealed`）
+- **分支 / 基线**：`feat/engram-residency-nvme`（基于封板点 `e3b9a0f` `wave-p4-m5-vision-prefix-profiles-sealed`）
 - **提交记录**：
   - Stage 1：`ba6eb08` — `HostTableResidency` + `g2m_engram_keeper` + 父进程 `mlock` + `/health` & `/metrics` + Wave 0 `bench_engram_io`
   - Stage 2：本报告随 Stage 2 提交 — `G2EP0001` (`P1 dense264` + `P2 block4k`) + `g2m_pack_engram` + 批内去重 + 运行时 AVX-512 bit-exact 解量化 + 64 分片 `MAP_SHARED` `TinyLfuRowCache` + 零依赖 `UringBatchReader` (`io_uring` + `O_DIRECT`)
-- **测试主机**：`.104`（双路 Xeon Platinum 8375C 128T，AVX-512F/BW/VL，944 GiB RAM，Linux 6.8.0-155，`/mnt/dsv41` ext4 `logical_block_size=512 B`, `nr_requests=256`, `[none]`）
+- **测试主机**：本地测试节点（双路 Xeon Platinum 8375C 128T，AVX-512F/BW/VL，944 GiB RAM，Linux 6.8.0-155，`/mnt/dsv41` ext4 `logical_block_size=512 B`, `nr_requests=256`, `[none]`）
 - **实测边界声明**：全部 `[实测]` 均在 8× Intel Gaudi2 HL-225 + 2× Xeon Platinum 8375C + 本地 NVMe 测试节点真实执行并落盘；已完成 **4 卡 Track C** 与 **8 卡全卡（Track A / Track B / Scenario A / Scenario B）** 硅片回归。
 
 ---
@@ -37,7 +37,7 @@
 
 ---
 
-## 3. Stage 2 实测对比矩阵（`.104` `bench_engram_io`，`O_DIRECT` 硬绕过 OS Page Cache） `[实测]`
+## 3. Stage 2 实测对比矩阵（本地测试节点 `bench_engram_io`，`O_DIRECT` 硬绕过 OS Page Cache） `[实测]`
 
 > 离线打包产物：`/mnt/dsv41/dsv41_engram.g2ep`（**`188.83 GiB`**，`P1 dense264`，耗时 `350.5 s`，`16,384` 随机+边界行/层逐字节校验 **PASS**，`/mnt/dsv41` 剩余 `146 GiB`）。
 
@@ -87,7 +87,7 @@
 
 ---
 
-## 5. 8 卡全卡硅片回归实证（`.104` `m0..m7`，`3478702`） `[实测]`
+## 5. 8 卡全卡硅片回归实证（本地测试节点 `m0..m7`，`3478702`） `[实测]`
 
 > 本组测试使用 `build/` 在独立 8 卡空闲窗口完成以下全部验证。
 
@@ -273,7 +273,7 @@
 
 - **改造范围**：纯 Layer 2 `UringBatchReader`（`slot_bytes` 扩至 `16 KiB`、`IORING_REGISTER_BUFFERS` + `IORING_REGISTER_FILES` 优雅降级、热路径 `IORING_OP_READ_FIXED` + `IOSQE_FIXED_FILE`、有序相邻/同 `512 B` 扇区合并上限 `16 KiB`），并在 `/health` 导出 `fixed_buffers / fixed_files / io_coalesced_reqs`。
 - **L0 门禁全绿**：GCC 13 `-Wall -Wextra` **0 警告**、`G2M_*` **0 新增**、4 静态库 **0 泄露**；`test_uring_batch_reader` 全部 PASS（`tmp_uring_direct_auto`: `fbuf=1, ffile=1, coal=1598, errors=0`；`test_coalescing_same_sector`: 256 笔连续 `264 B` 读合并为 **`9` 笔** `ReadFixed + FIXED_FILE` SQE，`coal=247, errors=0`）；`test_tinylfu_row_cache` **7/7**；`test_engram_tiered` **18/18 0-bit-diff**。
-- **CPU-only `O_DIRECT` 快速核验**：确认 `fbuf=1, ffile=1, errors=0, sf_timeouts=0` 零回退（`64G` 冷空 `32K = 14,665.1 tok/s`；`4R TP4` 冷空 `32K = 10,778.4 tok/s`；`8R SP8 128G` 冷空 `32K = 19,114.5 tok/s`；因 `.104` 虚拟 NVMe 受物理 IOPS 封顶，与 Phase C 持平，主要节省内核态 `pin_user_pages` 与 `fget/fput` 开销）。
+- **CPU-only `O_DIRECT` 快速核验**：确认 `fbuf=1, ffile=1, errors=0, sf_timeouts=0` 零回退（`64G` 冷空 `32K = 14,665.1 tok/s`；`4R TP4` 冷空 `32K = 10,778.4 tok/s`；`8R SP8 128G` 冷空 `32K = 19,114.5 tok/s`；因 本地测试节点 虚拟 NVMe 受物理 IOPS 封顶，与 Phase C 持平，主要节省内核态 `pin_user_pages` 与 `fget/fput` 开销）。
 
 ### 9.2 4 卡 / 8 卡真实 Gaudi2 硅片 E2E 终验（`m0..m7`, `P1-1 + P0 三件套`） `[实测]`
 

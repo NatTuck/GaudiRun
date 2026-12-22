@@ -21,22 +21,27 @@ graph TB
         VIS["g2m_vision_sidecar<br/>(CPU AVX-512 / Remote GPU,<br/>UDS + /dev/shm Zero-Copy, PyAV Video)"]
     end
 
-    subgraph ModelLayer["Layer 3: Model-Specific Engine"]
+    subgraph ModelLayer["Layer 3: Model-Specific Engines"]
         DSV["g2m_dsv41<br/>(Dsv41Engine, Dsv41ModelBackend,<br/>DSpark/DFly2 Plans, Engram, Prefill/Decode)"]
+        M5["g2m_mistral5<br/>(Mistral5Engine, Mistral5ModelBackend,<br/>GDP + Sparse MQA, MXFP4 MoE, MTP-3)"]
     end
 
-    subgraph ServingLayer["Layer 2: Model-Agnostic Serving & Text"]
-        SERVING["g2m_serving<br/>(IdxPageAllocator, HostKvOffload, KvTrace,<br/>PrefixRadixDir + NVMe L2, Control Laws,<br/>ModelBackend Contract, VisionClient)"]
-        TEXT["g2m_text<br/>(Tokenizer, GuidedDecoder PDA FSM,<br/>tool_call_format, Jinja Templates)"]
+    subgraph ServingLayer["Layer 2: Model-Agnostic Serving, Vision & Text"]
+        FE["g2m_server_frontend<br/>(CLI Parser, OpenAI HTTP/SSE Routes,<br/>Health/Metrics, Models Metadata)"]
+        SERVING["g2m_serving<br/>(ServingEngine, DpRouter, Supervisor,<br/>IdxPageAllocator, HostKvOffload, PrefixCaches,<br/>HostTableResidency, TinyLFU, UringBatchReader)"]
+        VISLIB["g2m_vision<br/>(HPU Pixtral Encoder, Image Decoder,<br/>VisionPipeline, Sidecar Client)"]
+        TEXT["g2m_text<br/>(BPE/Tekken Tokenizer, GuidedDecoder PDA FSM,<br/>tool_call_format, Jinja Templates)"]
     end
 
-    subgraph RuntimeLayer["Layer 1: Model-Agnostic Direct-SCAL Runtime"]
-        RT["g2m_runtime<br/>(Device/Stream, DirectRuntime, DirectPlan,<br/>DirectDynMmeSet, 50 MHz Tick Profiler,<br/>EpCommunicator Tier-2 HCCL, FastAR, ShmCoord,<br/>SyncAudit, FlightRecorder, CircuitBreaker,<br/>Telemetry: ITL + RoCE NIC Monitor)"]
-        TPC["tpc/ (182 Direct TPC VLIW Kernels)<br/>(tpc-clang, 0 VLM Spill Regressions, 0 ABI Mismatch)"]
+    subgraph RuntimeLayer["Layer 1: Model-Agnostic Direct-SCAL Runtime & Ops"]
+        OPS["g2m_ops<br/>(PlanBuilder, Reusable Op & Activation Builders)"]
+        RT["g2m_runtime<br/>(Device/Stream, DirectRuntime, DirectPlan,<br/>DirectDynMmeSet, 50 MHz Tick Profiler,<br/>CommBackend HCL/Native, FastAR, ShmCoord,<br/>SyncAudit, FlightRecorder, CircuitBreaker,<br/>Telemetry: ITL + RoCE NIC Monitor)"]
+        TPC["tpc/ (241 Direct TPC VLIW Kernels)<br/>(tpc-clang, 0 VLM Spill Regressions, 0 ABI Mismatch)"]
     end
 
+    SRV --> FE
     SRV --> DSV
-    SRV --> TEXT
+    SRV --> M5
     SRV -. "UDS / HTTP" .-> VIS
     TEST --> DSV
     TEST --> TEXT
@@ -44,8 +49,17 @@ graph TB
     ISO --> SERVING
     ISO --> TEXT
     DSV --> SERVING
+    DSV --> OPS
     DSV --> RT
+    M5 --> SERVING
+    M5 --> VISLIB
+    M5 --> OPS
+    M5 --> RT
+    FE --> SERVING
+    FE --> TEXT
     SERVING --> RT
+    VISLIB --> RT
+    OPS --> RT
     RT --> TPC
 ```
 
@@ -53,13 +67,17 @@ graph TB
 
 | CMake Target | Scope | Allowed Dependencies | Verification Gate |
 | :--- | :--- | :--- | :--- |
-| **`g2m_runtime`** | Bare-metal Gaudi2 Direct-SCAL runtime (`src/direct_mme*.cpp`, `src/runtime.cpp`, `src/ep_comm.cpp`, `src/telemetry.cpp`, ...) | SynapseAI, HCL, SCAL, `hl-thunk`, `tpc` objects | Zero `dsv41_*` or `engram` includes |
-| **`g2m_serving`** | Model-agnostic KV paging, host offload, Radix+NVMe L2 prefix cache, speculative/batching control laws, `ModelBackend` contract | `g2m_runtime` | Zero `dsv41_*` or `engram` includes |
-| **`g2m_text`** | BPE tokenizer, Guided JSON/Schema/DSML FSM (`GuidedDecoder`), Jinja chat renderer | `third_party/llama`, `nlohmann/json` | Zero `dsv41_*` or SynapseAI includes |
-| **`g2m_dsv41`** | DeepSeek-V4.1-Flash engine, DSpark/DFly2 plans, Engram, `Dsv41ModelBackend` | `g2m_serving`, `g2m_runtime` | Full Oracle / PPL / BatchInv / HBM gates |
+| **`g2m_runtime`** | Bare-metal Gaudi2 Direct-SCAL runtime (`src/direct_mme*.cpp`, `src/runtime.cpp`, `src/ep_comm.cpp`, `src/comm/*`, `src/telemetry.cpp`, ...) | SynapseAI, HCL, SCAL, `hl-thunk`, `tpc` objects | `0` `dsv41\|engram\|mistral5` symbols |
+| **`g2m_ops`** | Reusable model-agnostic `PlanBuilder` and op-level Direct-SCAL helpers | `g2m_runtime` | `0` `dsv41\|engram\|mistral5` symbols |
+| **`g2m_serving`** | Model-agnostic `ServingEngine`, `DpRouterServingBackend`, `serving_supervisor`, KV paging, host offload, Radix+NVMe L2 & `UnifiedRadixPrefixCache`, `HostTableResidency`, `TinyLfuRowCache`, `UringBatchReader`, control laws, `ModelBackend` contract | `g2m_runtime`, `g2m_text` | `0` `dsv41\|engram\|mistral5` symbols |
+| **`g2m_vision`** | HPU Pixtral Vision encoder, CPU JPEG/PNG/BMP decoder, `VisionPipeline`, sidecar client | `g2m_runtime`, `g2m_ops` | `0` `dsv41\|engram\|mistral5` symbols |
+| **`g2m_text`** | BPE/Tekken v15 tokenizer, Guided JSON/Schema/DSML FSM (`GuidedDecoder`), Jinja chat renderer | `third_party/llama`, `nlohmann/json` | `0` `dsv41\|engram\|mistral5` or SynapseAI symbols |
+| **`g2m_server_frontend`** | Unified CLI parser (`g2m_server_cli.cpp`), OpenAI HTTP/SSE routes (`g2m_server_routes.cpp`), `/health`, `/metrics`, `/v1/models` | `g2m_serving`, `g2m_text` | `0` `dsv41\|engram\|mistral5` symbols |
+| **`g2m_dsv41`** | DeepSeek-V4.1-Flash engine, DSpark/DFly2 plans, Engram, `Dsv41ModelBackend` | `g2m_serving`, `g2m_ops`, `g2m_runtime` | Full Oracle / PPL / BatchInv / HBM gates |
+| **`g2m_mistral5`** | Mistral 5 / NemoChonk-Nano-95B engine, GDP + Sparse MQA, MXFP4 MoE, MTP-3, `Mistral5ModelBackend` | `g2m_serving`, `g2m_vision`, `g2m_ops`, `g2m_runtime` | Full `L2 23/23` + `256K` Needle + HPU Vision parity |
 | **`g2m_core`** | Convenience `INTERFACE` umbrella linking `g2m_dsv41` | `g2m_dsv41`, `g2m_serving`, `g2m_runtime` | Used by `g2m_server` and `g2m_dsv41_test` |
 
-The L0 binary `test_runtime_serving_isolation` links **only** `g2m_serving + g2m_runtime + g2m_text`, and CI checks (`nm -C build/test_runtime_serving_isolation | grep -iE 'dsv41|engram'`) verify **zero** DeepSeek-V4.1 symbols enter the generic foundation.
+The automated isolation guard `python3 tools/check_layer_isolation.py --build-dir build --self-test` verifies all **6 core static archives** (`libg2m_runtime.a`, `libg2m_ops.a`, `libg2m_serving.a`, `libg2m_vision.a`, `libg2m_text.a`, `libg2m_server_frontend.a`) contain **zero** `dsv41`, `engram`, or `mistral5` symbols, and `test_runtime_serving_isolation` links strictly without model libraries.
 
 ---
 
@@ -109,7 +127,7 @@ Intel Gaudi2 HL-225 exposes `94.9687 GiB` usable HBM per card and a fixed `256 M
 | :--- | :--- |
 | `apps/g2m_server.cpp` | Multi-rank fork/bootstrap, SHM/RPC lifecycle, async-signal-safe `SIGINT`/`SIGTERM` self-pipe & bounded `/dev/accel` graceful teardown (`--shutdown-timeout-sec`) |
 | `apps/g2m_server_cli.cpp` | CLI flag parsing & validation (`0` net new `G2M_*` env vars), chat/VL template helpers, per-rank HBM telemetry publish |
-| `apps/g2m_server_routes.cpp` | OpenAI HTTP/SSE routes (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`), drain guard (`503`), Bearer auth, structured `/health`, and Prometheus `/metrics` |
+| `apps/g2m_server_routes.cpp` | OpenAI HTTP/SSE routes (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`), default sampling (`temperature=1.0`, `top_p=1.0`, overridable via `G2M_DEFAULT_TEMPERATURE` / `G2M_DEFAULT_TOP_P`), `repetition_penalty` / `repeat_penalty` alias and `min_p` (`[0, 1]`) sampling filters, effective `temp=`/`top_p=`/`min_p=` request completion logs, Olla/Nest-compatible `/v1/models` capability metadata (`include/g2m/models_metadata.hpp`), drain guard (`503`), Bearer auth, structured `/health`, and Prometheus `/metrics` |
 | `apps/g2m_server_sched.cpp` | Continuous-batching scheduler loop, DualPath rank placement, chunked prefill anti-stall slicing (Gate 9), async token delivery & rolling ITL capture |
 | `apps/g2m_server_rpc.cpp` | Collective multi-rank RPC dispatch, DSpark/DFly2 stochastic Eq.11 verification, Prompt Lookup trees, and Guided FSM logit hooks |
 
@@ -131,7 +149,7 @@ Intel Gaudi2 HL-225 exposes `94.9687 GiB` usable HBM per card and a fixed `256 M
 ### 4.5 Zero-HBM Multimodal Vision & Video Sidecar (`g2m_vision_sidecar`)
 
 - Decouples the 926 MiB vision tower into an out-of-process worker pool (`tools/vision_sidecar/`) running on dual-socket Xeon AVX-512 (or optional remote GPU with automatic failover to local UDS), preserving **`+0 B` HBM** on text-only deployments and only `60 KiB` (`bias_vl.bin`) when vision is enabled.
-- Exchanges BF16 visual token spans over `/dev/shm` zero-copy leases with dead-PID orphan reclamation, SHA-256 LRU caching, pure in-memory PyAV video scene-cut extraction (`15s / 60s / 5min`, `0` temp files), and strict SSRF / pixel-bomb / placeholder-injection defenses.
+- Exchanges BF16 visual token spans over `/dev/shm` zero-copy leases with dead-PID orphan reclamation, `1024 MiB` host-RAM SHA-256 LRU caching (default for both `vision_sidecar` `--cache-mb 1024` and on-HPU `HpuVisionEncoder` / `VisionPipeline`, `+0 B` HBM), pure in-memory PyAV video scene-cut extraction (`15s / 60s / 5min`, `0` temp files), and strict SSRF / pixel-bomb / placeholder-injection defenses.
 
 ### 4.6 7×24 Production Telemetry & `/dev/accel` Graceful Teardown
 
@@ -141,6 +159,16 @@ Intel Gaudi2 HL-225 exposes `94.9687 GiB` usable HBM per card and a fixed `256 M
   - **RoCE / HBL NIC Health**: `RoceHealthMonitor` runs a non-blocking background sysfs scanner (`>= 2.5 s` interval; **0 µs** on inference hot path) over `/sys/class/infiniband/hbl_*/ports/*/hw_counters/{cw_uncorrect_accum,cw_corrected_accum,pcs_link_toggles}`, reporting startup baseline, current totals, deltas (`roce_uncorrectable_delta`), and `roce_degraded`. Gracefully reports `"available": false` when sysfs is absent.
 - **Graceful `/dev/accel` Teardown**:
   - Async-signal-safe `SIGINT`/`SIGTERM` self-pipe (`pipe2(O_NONBLOCK | O_CLOEXEC)`) on Rank 0 drains HTTP (`503` to new requests), wakes/aborts in-flight active/prefill/queued waiters, stops the scheduler cleanly, broadcasts `CMD_QUIT` to all worker ranks, and unwinds `Dsv41Engine` / `DirectRuntime` / Synapse destructors cleanly so all HL-225 cards return to `768 MiB, 0%` with zero zombie `/dev/accel/accel*` handles. Master enforces `--shutdown-timeout-sec` (default `30s`) before escalating by PID only if a worker wedges.
+
+### 4.7 Layer-2 Host Table Residency, Tiered Row Cache & `io_uring` Batch Reader
+
+`g2m_serving` provides three model-agnostic host I/O primitives (zero SynapseAI dependency, zero model names, zero new `G2M_*` env vars):
+
+- **`HostTableResidency`** (`include/g2m/host_table_residency.hpp`, `src/host_table_residency.cpp`): keeps read-only file-backed host tables resident in RAM via non-redundant sequential buffered prewarm, coarse-grained `mlock()`, and a `mincore()` residency watchdog (`kPrewarm` / `kMlock` / `kMlockStrict` / `kAuto` / `kOff`), reusing the locks of an already-running keeper process detected through `/proc/<pid>/maps` + `smaps`.
+- **`TinyLfuRowCache`** (`include/g2m/tinylfu_row_cache.hpp`, `src/tinylfu_row_cache.cpp`): 64-shard bounded row cache pairing a 4-lane 4-bit Count-Min Sketch with a full-tag 2-bit Witness and bounded Clock eviction; the flat layout supports `MAP_SHARED` cross-process sharing across forked workers, and the batched `lookup_batch` / `admit_batch` API performs zero I/O while holding a shard lock.
+- **`UringBatchReader`** (`include/g2m/uring_batch_reader.hpp`, `src/uring_batch_reader.cpp`): dependency-free Linux `io_uring` batch reader (raw syscalls, no `liburing`) with `O_DIRECT` bounce buffers, registered files/buffers, offset-sorted worker fan-out for large batches, and automatic graceful fallback to `pread()`.
+
+The standalone CPU-only tools (`bench_engram_io`, `g2m_pack_engram`, `g2m_engram_keeper`) and L0 tests (`test_host_table_residency`, `test_tinylfu_row_cache`, `test_uring_batch_reader`, `test_engram_pack_and_avx512`, `test_engram_tiered`) link only `Threads::Threads rt` — never `g2m_serving` or SynapseAI — so they build and run on any Linux host.
 
 ---
 
@@ -184,5 +212,106 @@ Because `g2m_runtime`, `g2m_serving`, and `g2m_text` contain **zero** DeepSeek-V
 
 ### Day 5 — Numerical Parity & 50 MHz HW Profiling Sign-Off
 1. Run BF16 Golden Oracle logit comparison (`cos >= 0.995` / exact greedy argmax) and 6-digit PPL parity (`tools/eval_ppl_logprob.py`).
-2. Run `test_runtime_serving_isolation`, `check_phase4a_static_guards.py` (`0` new `G2M_*` env vars), and `check_oss_hygiene.py`.
+2. Run `test_runtime_serving_isolation`, `check_layer_isolation.py --build-dir build --self-test`, `check_phase4a_static_guards.py` (`0` new `G2M_*` env vars), `check_sync_manager.py`, and `check_oss_hygiene.py`.
 3. Capture a 50 MHz HW tick Gantt profile across target `(B_local, ctx_len)` buckets to prune idle gaps and tune `SmartDynKController` cost tables (`include/g2m/phase4a_control_laws.hpp`).
+
+---
+
+## 6. Complete `g2m_server` CLI Reference
+
+All options accepted by `apps/g2m_server_cli.cpp` (unknown or malformed arguments fail closed with exit code `2`):
+
+### Core Paths & Topology
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--arch` | `auto\|dsv41\|mistral5` | `auto` | Auto-detects `mistral5` from `tekken.json` or `G2EW0001` `.g2w` magic, else `dsv41`. |
+| `--help`, `-h` | Boolean flag | Off | Print CLI usage summary and exit `0`. |
+| `--modules` | Comma-separated int list (`[0..63]`, unique) | `0,1,2,3,4,5,6,7` | Gaudi2 module IDs to bind (`1..8` cards). |
+| `--ckpt` | Directory path | Model default | Checkpoint directory containing tokenizer and model config. |
+| `--weights` | Directory or `.g2w` file path | Model default | Packed `.g2w` weight shards (DSV4.1) or single `.g2w` file (Mistral 5). |
+| `--engram-meta` | File path | Model default | DSV4.1 Engram lookup metadata binary (`G2EM0001`). |
+| `--mme-desc`, `--mme-desc-dir` | Directory path | `./mme_descs` | Captured SynapseAI MME descriptor directory. |
+| `--scal-cfg` | File path | Auto-discovered | SCAL config JSON (`tools/scal-g2m.json`). |
+| `--tpc-dir` | Directory path | Auto-discovered | Compiled Gaudi2 TPC `.o` directory (241 objects). |
+| `--hcl-fp32` | Boolean flag | Off | Use FP32 MoE collectives for strict cross-rank parity (DSV4.1). |
+| `--comm-backend` | `hcl\|native` | `hcl` | Collective transport (`native` supported on Mistral 5; fails closed on DSV4.1). |
+| `--ep8-dyn-replicas` | Integer `[-1..16]` (`-1,0,4,8`) | `-1` (auto) | Dynamic hot-expert replica count on 8-card Track B (DSV4.1). |
+
+### Host Table Residency & Tiered NVMe Cache (DSV4.1 Engram)
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--engram-pack` | File path | Empty | Compact single-file `G2EP0001` Engram archive (256B FP8 E4M3FN + 8B E8M0 = 264B/row). |
+| `--engram-residency` | `auto\|off\|prewarm\|mlock\|mlock-strict` | `auto` | Host RAM residency & watchdog protection policy. |
+| `--engram-residency-reserve-gb` | Integer `>= 0` | `32` | Reserved host RAM headroom in GiB. |
+| `--engram-min-residency` | Float `[0.0, 1.0]` | `0.95` | Background `mincore()` watchdog rewarm threshold. |
+| `--engram-cache-gb` | Float `>= 0.0` | `0.0` | Tiered `TinyLfuRowCache` total host RAM budget in GiB (Scenario B). |
+| `--engram-cache-share` | `0\|1` | `1` | Share tiered row cache across ranks via `MAP_SHARED`. |
+| `--engram-io-engine` | `auto\|uring\|pread` | `auto` | NVMe batch reader engine. |
+| `--engram-direct-io` | `auto\|on\|off` | `auto` | `O_DIRECT` mode for NVMe Engram reads. |
+| `--engram-io-qd` | Integer `[0..256]` | `0` (auto) | Per-worker `io_uring` queue depth (`0` auto-aligns to NVMe queue depth). |
+
+### Serving, Context & Request Guardrails
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--host` | Bind address | `0.0.0.0` | HTTP listen address. |
+| `--port` | Integer `[1..65535]` | `8080` | HTTP listen port. |
+| `--model-name` | String | Model default | Served OpenAI model ID in `/v1/models` and responses. |
+| `--api-key` | String | Empty (`G2M_API_KEY`) | Optional HTTP Bearer API key. |
+| `--profile` | `interactive\|throughput` | `interactive` | Topology profile (`DP2xTP4` vs `DP8xEP8` on 8c DSV4.1; `TP4` vs `DP4` on 4c Mistral 5). |
+| `--max-seq-len` | Integer `[1..1048576]` | `32768` | Maximum context window length in tokens. |
+| `--max-prefill` | Integer `[1..65536]` | `256` | Non-SP4 prefill chunk cap. |
+| `--max-slots` | Integer `[1..64]` | Backend default | Maximum concurrent active slots per DP rank. |
+| `--max-queue` | Integer `>= 0` | `64` | Maximum pending HTTP requests in queue before HTTP 429. |
+| `--default-max-tokens` | Integer `[1..1048576]` | `32768` | Default completion token cap when omitted in request. |
+| `--keepalive-sec` | Integer `[0..86400]` | `10` | SSE keepalive comment interval (`0` disables). |
+| `--coalesce-ms` | Integer `[0..60000]` | `2` | Scheduler batch coalescing window in milliseconds. |
+| `--chunk-active-slice-toks` | Integer `>= 0` | `0` (auto) | Active prefill chunk slice cap for anti-stall interleaving. |
+| `--max-decompress-mb` | Integer `[1..512]` | `64` | HTTP request payload / `gzip` / `zstd` decompression cap. |
+
+### Speculative Decoding & Guided Output
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--drafter` | `none\|dspark\|dfly2` | `dspark` | Speculative drafter selector. |
+| `--dspark` / `--no-dspark` | Boolean flags | Enabled | Enable or disable built-in speculative drafter (DSpark / MTP-3). |
+| `--dfly2-dir` | Directory path | Empty | External DFly2 drafter weight directory. |
+| `--dfly2-topk` | Integer `[1..64]` | `3` | External drafter top-k candidates. |
+| `--smart-dyn-k` | `auto\|off\|fixed1..fixed6` | `auto` | Adaptive physical bucket shrinking controller (DSV4.1). |
+| `--c1-tree-mode` | `auto\|n6\|n8\|n12\|fixed6\|fixed8\|fixed12` | `auto` | Single-stream speculative tree mode (DSV4.1). |
+| `--fb128-mode` | `auto\|f2` | `auto` | Folded high-concurrency bucket mode (DSV4.1). |
+| `--prompt-lookup` | `0\|1` | `1` | Suffix-matching Prompt Lookup acceleration. |
+| `--guided-decoding` | `0\|1` | `1` | Guided JSON / JSON Schema / DSML tool-call FSM. |
+
+### KV Cache & Prefix Reuse
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--kv-paged` | `0\|1` | Auto | Paged KV + host-RAM offload toggle (DSV4.1). |
+| `--host-kv-hbm-rows` | Power-of-2 integer `>= 1024` | Auto | Per-slot hot HBM decode window rows (DSV4.1). |
+| `--kv-trace` | File path | Empty | Diagnostic KV allocator trace output file. |
+| `--prefix-cache-mb` | Integer `>= 0` | `32768` | In-RAM `/dev/shm` or PCIe radix prefix cache budget in MiB (`0` disables). |
+| `--prefix-shm-name` | POSIX SHM name | Auto | POSIX shared memory segment name for prefix cache. |
+| `--prefix-peer-shm` | POSIX SHM name (repeatable) | None | Mount peer read-only prefix SHM segment. |
+| `--no-prefix-peer-auto` | Boolean flag | Off | Disable automatic peer SHM discovery. |
+| `--prefix-disk-dir` | Directory path | Empty | Persistent NVMe L2 prefix cache directory. |
+| `--prefix-disk-max-mb` | Integer `>= 0` | `16384` | Max NVMe L2 prefix cache size in MiB. |
+| `--prefix-disk-async` | `0\|1` | `1` | Async background NVMe L2 persistence writes. |
+| `--prefix-disk-io-threads` | Integer `[1..16]` | `4` | NVMe L2 I/O thread count. |
+| `--prefix-disk-fp-salt` | String | Empty | Additional model-fingerprint salt for prefix disk cache isolation. |
+
+### Multimodal Vision, Reliability & Shutdown
+| Flag | Values / Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--vision-endpoint` | `unix:///...`, `http://...`, or `hpu[:///path]` | Empty | Vision sidecar URL or on-HPU Pixtral bundle path (Mistral 5). |
+| `--vision-fallback-endpoint` | Endpoint URL | Empty | Automatic fallback vision sidecar endpoint. |
+| `--bias-vl` | File path | Auto | Optional DSV4.1 vision routing bias file (`bias_vl.bin`). |
+| `--vision-timeout-ms` | Integer `[500..3600000]` | `180000` | Vision encode timeout in milliseconds. |
+| `--flight-recorder` | File path | Empty | Flight recorder ring-buffer dump path. |
+| `--circuit-breaker` | Boolean flag | Off | Enable degeneration repetition-loop circuit breaker. |
+| `--cb-max-cycles` | Integer `>= 0` | `3` | Circuit breaker max repetition cycles. |
+| `--cb-min-span` | Integer `>= 1` | `32` | Circuit breaker minimum span tokens. |
+| `--cb-max-nudges` | Integer `>= 0` | `0` | Circuit breaker max nudges before stop. |
+| `--cb-snapshot` | File path | Empty | Circuit breaker snapshot dump path. |
+| `--shutdown-timeout-sec` | Integer `[1..120]` | `30` | Bounded graceful `/dev/accel` teardown timeout in seconds. |
+| `--roce-sysfs-dir` | Directory path | `/sys/class/infiniband` | InfiniBand / RoCEv2 sysfs root for NIC health telemetry. |
+
+### Default Sampling & Environment Overrides
+Both `--arch dsv41` and `--arch mistral5` default to `temperature = 1.0` and `top_p = 1.0` when omitted by the client (matching OpenAI defaults and avoiding greedy repetition loops), while explicit `"temperature": 0.0` preserves exact deterministic greedy decoding. Operators can override defaults via `G2M_DEFAULT_TEMPERATURE` (`>= 0`, default `1.0`) and `G2M_DEFAULT_TOP_P` (`(0, 1]`, default `1.0`). Per-request sampling supports `temperature`, `top_p`, `top_k`, `min_p` (`[0, 1]`, preserving argmax), `repetition_penalty` (and `repeat_penalty` alias, with `repetition_penalty` taking precedence if both are supplied), `presence_penalty`, `frequency_penalty`, and `seed`. Every `[req #...]` completion log appends effective `temp=%.2f top_p=%.2f` (plus `min_p=%.2f` when `> 0`).

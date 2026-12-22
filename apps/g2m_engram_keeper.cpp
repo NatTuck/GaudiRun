@@ -16,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +29,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
@@ -131,6 +134,7 @@ std::string read_boot_id() {
 }
 
 // /proc/<pid>/stat field 22 (starttime) == token index 19 after the last ") ".
+// Rejects zombie ('Z') and dead ('X'/'x') processes (field 3 == idx 0).
 bool read_process_start(int64_t pid, uint64_t& out) {
     if (pid <= 0) return false;
     std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
@@ -146,8 +150,17 @@ bool read_process_start(int64_t pid, uint64_t& out) {
         if (pos >= line.size()) break;
         size_t end = pos;
         while (end < line.size() && line[end] != ' ') ++end;
+        if (idx == 0) {
+            const char state = line[pos];
+            if (state == 'Z' || state == 'X' || state == 'x') return false;
+        }
         if (idx == 19) {
-            out = std::strtoull(line.substr(pos, end - pos).c_str(), nullptr, 10);
+            const std::string tok = line.substr(pos, end - pos);
+            errno = 0;
+            char* endp = nullptr;
+            const unsigned long long v = std::strtoull(tok.c_str(), &endp, 10);
+            if (errno == ERANGE || endp == tok.c_str() || *endp != '\0') return false;
+            out = uint64_t(v);
             return true;
         }
         ++idx;
@@ -230,6 +243,18 @@ bool read_pack_header(const std::string& path, PackHeader& h, std::string& err) 
         err = "cannot open engram pack " + path + ": " + std::strerror(errno);
         return false;
     }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        err = "fstat failed on engram pack " + path + ": " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    if (st.st_size < 4096) {
+        err = "engram pack " + path + " is truncated (< 4096 bytes)";
+        ::close(fd);
+        return false;
+    }
+    const uint64_t file_size = uint64_t(st.st_size);
     std::array<uint8_t, 4096> buf{};
     const bool ok = pread_full(fd, buf.data(), buf.size(), 0);
     ::close(fd);
@@ -269,6 +294,10 @@ bool read_pack_header(const std::string& path, PackHeader& h, std::string& err) 
         err = "engram pack " + path + ": unsupported version " + std::to_string(h.version);
         return false;
     }
+    if (h.layout_kind != 1u && h.layout_kind != 2u) {
+        err = "engram pack " + path + ": unsupported layout_kind " + std::to_string(h.layout_kind);
+        return false;
+    }
     if (h.n_layers != 2) {
         err = "engram pack " + path + ": n_layers=" + std::to_string(h.n_layers) + " (expected 2)";
         return false;
@@ -282,6 +311,12 @@ bool read_pack_header(const std::string& path, PackHeader& h, std::string& err) 
             err = "engram pack " + path + ": shard_bytes[" + std::to_string(i) + "] == 0";
             return false;
         }
+        if (h.shard_offset[i] < 4096 || h.shard_offset[i] > file_size ||
+            h.shard_bytes[i] > file_size - h.shard_offset[i]) {
+            err = "engram pack " + path + ": shard[" + std::to_string(i) + "] extent exceeds file size (" +
+                  std::to_string(file_size) + " B)";
+            return false;
+        }
     }
     return true;
 }
@@ -289,23 +324,32 @@ bool read_pack_header(const std::string& path, PackHeader& h, std::string& err) 
 bool safetensors_tensor_range(const nlohmann::json& hdr,
                               const std::string& key,
                               uint64_t data_base,
+                              uint64_t file_size,
                               uint64_t& off,
                               uint64_t& end,
                               std::string& err) {
     const auto it = hdr.find(key);
-    if (it == hdr.end()) {
+    if (it == hdr.end() || !it->is_object()) {
         err = "missing tensor " + key;
         return false;
     }
     const auto doff_it = it->find("data_offsets");
-    if (doff_it == it->end() || !doff_it->is_array() || doff_it->size() != 2) {
+    if (doff_it == it->end() || !doff_it->is_array() || doff_it->size() != 2 ||
+        !doff_it->at(0).is_number_unsigned() || !doff_it->at(1).is_number_unsigned()) {
         err = "bad data_offsets for " + key;
         return false;
     }
-    off = data_base + doff_it->at(0).get<uint64_t>();
-    end = data_base + doff_it->at(1).get<uint64_t>();
-    if (end <= off) {
-        err = "empty byte range for " + key;
+    try {
+        const uint64_t rel_off = doff_it->at(0).get<uint64_t>();
+        const uint64_t rel_end = doff_it->at(1).get<uint64_t>();
+        if (rel_end <= rel_off || rel_end > file_size || data_base > file_size - rel_end) {
+            err = "out-of-bounds byte range for " + key;
+            return false;
+        }
+        off = data_base + rel_off;
+        end = data_base + rel_end;
+    } catch (const std::exception& e) {
+        err = std::string("bad data_offsets for ") + key + ": " + e.what();
         return false;
     }
     return true;
@@ -352,8 +396,15 @@ bool resolve_safetensors_extents(const std::string& ckpt,
             err = "cannot open shard " + shard_path + ": " + std::strerror(errno);
             return false;
         }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 8) {
+            ::close(fd);
+            err = "fstat failed or truncated shard " + shard_path;
+            return false;
+        }
+        const uint64_t file_size = uint64_t(st.st_size);
         uint64_t hlen = 0;
-        if (!pread_full(fd, &hlen, 8, 0) || hlen == 0 || hlen > (64ull << 20)) {
+        if (!pread_full(fd, &hlen, 8, 0) || hlen == 0 || hlen > (64ull << 20) || 8ull + hlen > file_size) {
             ::close(fd);
             err = "bad safetensors header length in " + shard_path;
             return false;
@@ -375,8 +426,8 @@ bool resolve_safetensors_extents(const std::string& ckpt,
         }
         const uint64_t data_base = 8 + hlen;
         uint64_t w_off = 0, w_end = 0, s_off = 0, s_end = 0;
-        if (!safetensors_tensor_range(hdr, wkey, data_base, w_off, w_end, err) ||
-            !safetensors_tensor_range(hdr, skey, data_base, s_off, s_end, err)) {
+        if (!safetensors_tensor_range(hdr, wkey, data_base, file_size, w_off, w_end, err) ||
+            !safetensors_tensor_range(hdr, skey, data_base, file_size, s_off, s_end, err)) {
             err = shard_path + ": " + err;
             return false;
         }
@@ -420,7 +471,7 @@ bool resolve_pack_extents(const std::string& pack_path,
 // ---------------------------------------------------------------- ready.json
 
 bool write_ready_json(const std::string& state_dir, const std::string& body, std::string& err) {
-    const std::string tmp = state_dir + "/ready.tmp";
+    const std::string tmp = state_dir + "/ready.tmp." + std::to_string(static_cast<long>(::getpid()));
     const std::string dst = state_dir + "/ready.json";
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -504,6 +555,18 @@ bool parse_args(int argc, char** argv, Options& o, bool& want_help, std::string&
             val = argv[++i];
             return true;
         };
+        auto parse_double_strict = [&](const char* name, double& dst) -> bool {
+            if (!need(name)) return false;
+            errno = 0;
+            char* endp = nullptr;
+            const double v = std::strtod(val.c_str(), &endp);
+            if (errno == ERANGE || endp == val.c_str() || *endp != '\0' || !std::isfinite(v)) {
+                err = std::string("invalid numeric value for ") + name + ": '" + val + "'";
+                return false;
+            }
+            dst = v;
+            return true;
+        };
         if (a == "--help" || a == "-h") {
             want_help = true;
             return true;
@@ -517,11 +580,9 @@ bool parse_args(int argc, char** argv, Options& o, bool& want_help, std::string&
             if (!need("--engram-pack")) return false;
             o.engram_pack = val;
         } else if (a == "--reserve-gb") {
-            if (!need("--reserve-gb")) return false;
-            o.reserve_gb = std::strtod(val.c_str(), nullptr);
+            if (!parse_double_strict("--reserve-gb", o.reserve_gb)) return false;
         } else if (a == "--min-residency") {
-            if (!need("--min-residency")) return false;
-            o.min_residency = std::strtod(val.c_str(), nullptr);
+            if (!parse_double_strict("--min-residency", o.min_residency)) return false;
         } else if (a == "--mode") {
             if (!need("--mode")) return false;
             o.mode = val;
@@ -529,8 +590,7 @@ bool parse_args(int argc, char** argv, Options& o, bool& want_help, std::string&
             if (!need("--state-dir")) return false;
             o.state_dir = val;
         } else if (a == "--check-interval-sec") {
-            if (!need("--check-interval-sec")) return false;
-            o.check_interval_sec = std::strtod(val.c_str(), nullptr);
+            if (!parse_double_strict("--check-interval-sec", o.check_interval_sec)) return false;
         } else {
             err = "unknown argument: " + a;
             return false;
@@ -587,6 +647,30 @@ int main(int argc, char** argv) {
         }
     }
     const std::string ready_path = opt.state_dir + "/ready.json";
+    const std::string lock_path = opt.state_dir + "/keeper.lock";
+
+    // 1b. Acquire exclusive non-blocking flock so concurrent keeper launches cannot race on ready.json.
+    const int lock_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0) {
+        std::fprintf(stderr, "g2m_engram_keeper: cannot open lock file %s: %s\n",
+                     lock_path.c_str(), std::strerror(errno));
+        return 1;
+    }
+    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr, "g2m_engram_keeper: another keeper holds exclusive lock on %s (%s)\n",
+                     lock_path.c_str(), std::strerror(errno));
+        ::close(lock_fd);
+        return 1;
+    }
+    struct ScopedLockFd {
+        int fd = -1;
+        ~ScopedLockFd() {
+            if (fd >= 0) {
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
+        }
+    } lock_guard{lock_fd};
 
     // 2. Refuse to clobber a live keeper.
     const std::string boot_id = read_boot_id();
@@ -662,6 +746,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     const g2m::HostTableResidencyStats st = residency.stats();
+
+    if (g_stop != 0) {
+        residency.stop();
+        return 0;
+    }
 
     // 6. Publish ready.json atomically.
     nlohmann::json j;

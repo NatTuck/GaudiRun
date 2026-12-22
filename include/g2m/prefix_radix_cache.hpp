@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -20,6 +21,8 @@
 #include <vector>
 
 namespace g2m {
+
+class PrefixDevVaSlabPool;
 
 struct VlPrefixSpan {
     int32_t start_pos = 0;
@@ -231,9 +234,12 @@ public:
         uint64_t block_data_off = 0;
         uint64_t ckpt_data_off = 0;
         uint64_t total_bytes = 0;
+        // Optional PCIe mapping hooks used ONLY when shm_share == false (never pins sparse /dev/shm).
+        std::function<uint64_t(void*, size_t)> map_host_pcie;
+        std::function<void(uint64_t)> unmap_host_pcie;
     };
 
-    PrefixShmPool() = default;
+    PrefixShmPool();
     ~PrefixShmPool();
     PrefixShmPool(const PrefixShmPool&) = delete;
     PrefixShmPool& operator=(const PrefixShmPool&) = delete;
@@ -242,7 +248,8 @@ public:
     static std::string lease_shm_name(const std::string& shm_name) { return shm_name + "_lease"; }
     static Config plan_pool(const PrefixKvLayout& layout, uint64_t requested_budget_bytes,
                             bool shm_share, const std::string& shm_name,
-                            uint64_t& effective_budget_bytes);
+                            uint64_t& effective_budget_bytes,
+                            uint64_t shm_avail_override = 0);
 
     void create_owner(const Config& cfg);
     void attach_worker(const Config& cfg);
@@ -255,8 +262,14 @@ public:
 
     uint8_t* block_ptr(uint32_t slot);
     const uint8_t* block_ptr_const(uint32_t slot) const;
+    uint64_t block_dev_va(uint32_t slot) const noexcept;
     uint8_t* ckpt_ptr(uint32_t slot);
     const uint8_t* ckpt_ptr_const(uint32_t slot) const;
+
+    // On-demand per-slot physical backing in /dev/shm (preserves sparse ftruncate at startup while
+    // guaranteeing SIGBUS-free ENOSPC handling before any write to a newly allocated slot).
+    bool ensure_block_backed(uint32_t slot) noexcept;
+    bool ensure_ckpt_backed(uint32_t slot) noexcept;
 
     void release_block_slot(uint32_t slot);
     void release_ckpt_slot(uint32_t slot);
@@ -295,9 +308,18 @@ private:
     uint64_t dead_leases_reclaimed_ = 0;
     double last_reclaim_us_ = 0.0;
 
-    // Fallback heap storage when shm_share == false
+    // Per-slot /dev/shm backing bitmaps (cleared on FALLOC_FL_PUNCH_HOLE in release_*_slot).
+    std::vector<uint8_t> block_backed_;
+    std::vector<uint8_t> ckpt_backed_;
+
+    // Fallback heap or DevVA slab storage when shm_share == false
     std::vector<std::vector<uint8_t>> local_blocks_;
     std::vector<std::vector<uint8_t>> local_ckpts_;
+    std::unique_ptr<PrefixDevVaSlabPool> devva_pool_;
+    std::vector<uint8_t*> local_block_ptrs_;
+    std::vector<uint64_t> local_block_dev_vas_;
+    std::vector<uint32_t> local_block_slab_idx_;
+    std::vector<uint32_t> local_block_slot_idx_;
 };
 
 // Cross-instance Peer-RO reader manager: discovers sibling same-UID /dev/shm/g2m_pfx_* pools
@@ -499,6 +521,7 @@ public:
     void shutdown();
 
     bool enabled() const noexcept;
+    bool async_writes() const noexcept { return async_writes_; }
     const std::string& dir() const { return dir_; }
     PrefixHash128 model_fingerprint() const noexcept { return model_fp_; }
     uint64_t max_disk_bytes() const noexcept { return max_disk_bytes_; }
@@ -510,6 +533,8 @@ public:
     bool has_block_indexed(PrefixHash128 key) const;
     bool has_block_verified(PrefixHash128 key) const;
     bool has_block_verified_or_inflight(PrefixHash128 key) const;
+    bool has_ckpt_verified(PrefixHash128 full_key, int prefix_len, bool full_40l) const;
+    bool has_ckpt_inflight(PrefixHash128 full_key, int prefix_len, bool full_40l) const;
     bool save_block(PrefixHash128 key, const uint8_t* data, size_t bytes,
                     PrefixHash128 mm_salt = {});
     bool load_block(PrefixHash128 key, uint8_t* dst, size_t expected_bytes,

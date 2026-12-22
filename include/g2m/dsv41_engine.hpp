@@ -9,8 +9,10 @@
 #include "g2m/kv_cache.hpp"
 #include "g2m/kv_trace.hpp"
 #include "g2m/mtp_varlen.hpp"
-#include "g2m/phase4a_control_laws.hpp"
+#include "g2m/dsv41_control_laws.hpp"
+#include "g2m/model_backend.hpp"
 #include "g2m/prefix_radix_cache.hpp"
+#include "g2m/unified_prefix_cache.hpp"
 #include "g2m/runtime.hpp"
 #include "g2m/spec_sampling.hpp"
 #include "g2m/weights.hpp"
@@ -50,6 +52,7 @@ struct Dsv41Config {
     int dfly2_top_k = 3;       // DFly2 MoE experts per token (official dfly2_dsv41_flash_draft_config.json = 3!)
     std::string kv_trace_path; // non-tuning diagnostic CLI (--kv-trace PATH): G2MKVT v1 + 4B MoE routing histogram
     int host_kv_hbm_rows = 0;  // Phase 4A W2: Decode hot-row cap R_dec (0 -> default 4096; diagnostic CLI override >=1024 pow2)
+    uint64_t host_kv_private_budget_bytes = 0;  // 0 = default (24 GiB/rank); >0 = dynamic cap from post-residency RAM
     int kv_paged = -1;         // Phase 4A W3: -1 = auto (on when host_offload && compact_idx), 0 = off, 1 = on (diagnostic CLI)
     bool fb128_force_f2 = false;  // Phase 4A W5b diagnostic CLI (--fb128-mode f2): latch CL-5 F2 (2x FB96) for L2 verification
     bool hcl_fp32 = false;        // Phase 6 W3.2 opt-in CLI (--hcl-fp32): FP32 MoE AllReduce/ReduceScatter on 8-card Form A
@@ -97,13 +100,7 @@ struct Dsv41StepResult {
     std::vector<float> logits;  // filled if copy_logits=true
 };
 
-struct PromptTokenLogprob {
-    int32_t token_id = 0;
-    float logprob = 0.0f;
-    int32_t rank = 0;          // 1-based rank (1 == argmax)
-    int32_t top1_id = 0;
-    float top1_logprob = 0.0f;
-};
+// PromptTokenLogprob moved to g2m/model_backend.hpp (L2 model-agnostic ABI)
 
 struct Dsv41BatchResult {
     std::vector<int32_t> next_tokens;  // size B_local
@@ -180,6 +177,10 @@ public:
     bool bias_vl_loaded() const noexcept { return bias_vl_buf_ != nullptr; }
     bool kv_reserve(int slot, int total_tokens);
     void kv_release(int slot);
+    // Release mapped KV/shared blocks for `slot` while preserving its pre-existing paged admission reservation.
+    void kv_release_keep_reservation(int slot);
+    // Exact increase in `kv_budget().admission_free_pages` if `kv_release(slot)` were called right now.
+    int kv_release_freed_admission_pages(int slot) const noexcept;
     void kv_move_slot(int a, int b, bool discard_b = false);
     KvBudgetInfo kv_budget() const;
     void detach_host_kv_shared_blocks(int slot);
@@ -290,7 +291,8 @@ public:
                           const uint8_t* ckpt_src, size_t ckpt_bytes,
                           const int32_t* prefix_tokens,
                           bool zero_copy_views = false,
-                          bool allow_sharded_ag = true);
+                          bool allow_sharded_ag = true,
+                          const uint64_t* block_dev_vas = nullptr);
     void arm_interior_swa_capture(const std::vector<int>& positions);
     std::vector<InteriorSwaCapture> take_interior_swa_captures();
 
@@ -500,7 +502,7 @@ public:
     bool mtp_conf_debug() const { return mtp_conf_debug_; }
     uint64_t mtp2_conf_proj_addr() const { return mtp2_conf_proj_addr_; }
     const MTPVarlenScheduler& mtp_varlen() const { return mtp_varlen_; }
-    uint64_t code_pool_eviction_count() const { return cp_hyst_.total_evictions; }
+    uint64_t code_pool_eviction_count() const { return cp_hyst_.total_evictions + rt_.code_pool_evictions(); }
     bool fb128_degraded_to_f2() const { return cp_hyst_.fb128_degraded_to_f2; }
     // Live DP bucket & idx_mme_dp_seg residency bitmask for zero-eviction SmartDynK code_pool budgeting (+0 B HBM).
     uint32_t dp_plan_residency_mask() const noexcept {
@@ -528,7 +530,6 @@ private:
         uint64_t mxfp8_swiglu = 0;
         uint64_t mxfp8_swiglu_b = 0;
         uint64_t mxfp8_deq = 0;
-        uint64_t mxfp8_deq_f8 = 0;
         uint64_t mxfp8_deq_f8_pc = 0;
         uint64_t bf16_to_f8 = 0;
         uint64_t bf16_to_f8_hilo = 0;
@@ -685,7 +686,6 @@ private:
         uint64_t c1_moe_pack = 0;
         uint64_t zb_moe_pack = 0;
         uint64_t c1_sram_tp4_pack = 0;
-        uint64_t moe_reduce_ovf = 0;
         uint64_t moe_mme_reduce_f8_ovf = 0;
         // Phase P7: Paged Flat-Row MoE
         uint64_t moe_gather_flat_f8 = 0;
@@ -1736,10 +1736,16 @@ private:
     std::unique_ptr<HostBuffer> h_small_;
     std::unique_ptr<HostBuffer> prefix_stage_buf_[2];
     std::unique_ptr<Event> prefix_stage_ev_[2];
+    // Wave V2.3: lazy host-only 2x16 MiB THP DevVA staging pool (+0 B HBM; unmapped on destruction).
+    std::unique_ptr<PrefixDevVaSlabPool> prefix_devva_pool_;
+    uint8_t* prefix_devva_ptr_[2] = {nullptr, nullptr};
+    uint64_t prefix_devva_va_[2] = {0ull, 0ull};
+    bool prefix_devva_init_tried_ = false;
     std::vector<int> interior_cap_pos_;
     std::vector<InteriorSwaCapture> interior_captures_;
 
     void ensure_prefix_stage_bufs(bool double_buf);
+    void ensure_prefix_devva_stage_bufs();
     std::vector<std::pair<uint64_t, uint64_t>> build_prefix_segments(int slot, int prefix_len, bool full_40l) const;
 
     // Pre-cached flat per-layer shared weight addresses (eliminates ~800 string map probes/chunk in prefill!)
@@ -2294,6 +2300,8 @@ private:
     void dump_bf16_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
     void dump_f32_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
     void dump_i32_last(const std::string& key, uint64_t addr, int T, int elems_per_tok, Dsv41StepDebug& dbg);
+
+    bool all_ranks_agree_and(bool local_val) const;
 };
 
 struct ScopedVlSpans {

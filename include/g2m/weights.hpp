@@ -1,4 +1,4 @@
-// g2m binary weight packs (.g2w, magic G2MW0001): 256-byte aligned tensor arena uploaded via double-buffered DMA.
+// g2m binary weight packs (.g2w, magic G2MW0001 / G2EW0001): 256-byte aligned tensor arena uploaded via double-buffered DMA.
 #pragma once
 
 #include "g2m/runtime.hpp"
@@ -26,6 +26,13 @@ struct WeightEntry {
     bool in_hbm = false;
 };
 
+struct TensorSliceSpec {
+    int axis = 0;            // 0 = outermost dim; 1 = dim 1 (2D col slice); -1 = innermost dim (last axis)
+    uint64_t offset = 0;     // element offset along target axis
+    uint64_t count = 0;      // slice length along target axis
+    uint64_t pad_align = 1;  // optional zero-pad alignment on sliced dimension
+};
+
 struct UploadStats {
     double seconds = 0;
     double gib = 0;
@@ -43,6 +50,7 @@ public:
 
     const std::string& path() const { return path_; }
     const std::string& header_json() const { return header_; }
+    const std::string& pack_format() const { return format_; }
     uint64_t data_bytes() const { return data_bytes_; }
     const std::map<std::string, WeightEntry>& entries() const { return entries_; }
 
@@ -57,12 +65,14 @@ public:
     // Stream entire data region into one HBM arena with overlapped multi-threaded pread + double-buffered H2D DMA.
     UploadStats upload(const Device& device, const Stream& stream, uint64_t chunk_bytes = 256ull << 20);
     // Stream only tensors passing keep_fn(name) tightly into one HBM arena; excluded tensors remain readable via read_into().
-    // When group_expert_layers is true, lays out l0..l39.moe.{w13.w,w13.s,w2.w,w2.s} contiguously across layers for zero-patch 3D TPC indexing!
+    // When group_expert_layers is true, lays out routed MoE layer tensors contiguously across layers for 3D TPC indexing.
+    // An optional sort_key_fn overrides the default layer-MoE grouping key.
     UploadStats upload_filtered(const Device& device,
                                 const Stream& stream,
                                 const std::function<bool(const std::string&)>& keep_fn,
                                 uint64_t chunk_bytes = 256ull << 20,
-                                bool group_expert_layers = false);
+                                bool group_expert_layers = false,
+                                const std::function<std::pair<int, int>(const std::string&)>& sort_key_fn = nullptr);
     const DeviceBuffer& arena() const;
     uint64_t arena_bytes() const noexcept { return arena_ ? arena_->size() : 0ull; }
     uint64_t addr(const std::string& name) const;
@@ -95,8 +105,11 @@ public:
     int tp_moe_world() const { return tp_moe_world_; }
     bool tp_moe_pad_w13_256() const { return tp_moe_pad_w13_256_; }
 
-    // Row-slice a tensor entry before upload_filtered/read (used by TP4-Dense to load 1/4 of head.weight/markov.head).
+    // Row-slice a tensor entry before upload_filtered/read (axis 0 contiguous slice).
     void set_tensor_row_slice(const std::string& name, uint64_t row_start, uint64_t row_count);
+    // Generic online tensor slicing along axis 0 (contiguous), axis 1 (2D col), or -1 (innermost dim, incl. 3D [E,K,N]).
+    void set_tensor_slice(const std::string& name, const TensorSliceSpec& spec);
+    bool has_tensor_slice(const std::string& name) const { return tensor_slices_.count(name) != 0; }
 
 private:
     struct ShardMeta {
@@ -104,17 +117,22 @@ private:
         uint64_t data_start = 0;
         std::map<std::string, WeightEntry> entries;
     };
-    std::string path_, path_b_, header_;
+    std::string path_, path_b_, header_, format_;
     bool merged_ = false;
     bool ep4_permuted_ = false;
     int ep4_rank_ = 0;
     int ep4_e_loc_ = 96;
+    uint64_t ep_num_shards_ = 0;
+    uint64_t ep_experts_per_shard_ = 0;
+    uint64_t ep_total_experts_ = 0;
     bool tp_moe_sliced_ = false;
     int tp_moe_rank_ = 0;
     int tp_moe_world_ = 1;
     bool tp_moe_pad_w13_256_ = false;
     std::vector<ShardMeta> ep8_shards_;
     std::vector<std::vector<int>> ep4_perm_;
+    std::map<std::string, TensorSliceSpec> tensor_slices_;
+    std::map<std::string, std::vector<uint64_t>> orig_shapes_;
     uint64_t data_start_ = 0;
     uint64_t data_start_b_ = 0;
     uint64_t data_bytes_ = 0;

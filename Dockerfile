@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# GaudiRun multi-stage container build for 4x / 8x Intel Gaudi2 (HL-225).
+# GaudiRun multi-stage container build for 1x-8x Intel Gaudi2 (HL-225).
 #
 # Targets:
 #   - runtime (default): Lean SynapseAI 1.24.1 container with compiled g2m_server,
-#       g2m_direct_tool, all 181 Gaudi2 TPC .o kernels, and weight packing tools.
+#       g2m_direct_tool, g2m_pack_engram, g2m_engram_keeper, all 241 Gaudi2 TPC .o kernels,
+#       and weight/vision packing tools (DeepSeek-V4.1 + Mistral 5).
 #       Pass --build-arg BUILD_VISION=1 to also install vision_sidecar/.venv inside
 #       the runtime image; otherwise keep core text-only serving lean and run the
 #       separate `vision-sidecar` target (`docker compose --profile vision up -d`).
@@ -18,13 +19,14 @@
 #       gaudirun:latest capture /out 0
 #   Because `docker build` has no /dev/accel HPU access, generate ./mme_descs once
 #   per Gaudi2 node and mount it read-only at /opt/gaudirun/mme_descs.
+#   (Mistral 5 synthesizes all 555 text + 40 vision MME templates on host — zero capture required.)
 
 ARG BASE_IMAGE=vault.habana.ai/gaudi-docker/1.24.1/ubuntu24.04/habanalabs/pytorch-installer-2.11.0:latest
 ARG RUNTIME_IMAGE=${BASE_IMAGE}
 ARG VISION_BASE_IMAGE=python:3.12-slim
 
 # ---------------------------------------------------------------------------
-# Stage 1: Build C++20 server, MME capture tool, and all 181 Gaudi2 TPC kernels
+# Stage 1: Build C++20 server, MME capture tool, Engram tools, and all 241 Gaudi2 TPC kernels
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS builder
 
@@ -55,6 +57,8 @@ COPY tools/scal-g2m.json \
      tools/dsv41_ep4_placement.json \
      tools/pack_dsv41_g2w.py \
      tools/extract_dsv41_vision.py \
+     tools/pack_mistral5_g2w.py \
+     tools/extract_mistral5_vision.py \
      ./tools/
 COPY tools/test_*.cpp \
      tools/bench_engram_io.cpp \
@@ -74,13 +78,15 @@ RUN mkdir -p /opt/gaudirun/bin /opt/gaudirun/tpc /opt/gaudirun/tools/vision_side
     && install -m 0755 /src/build/g2m_pack_engram /opt/gaudirun/bin/g2m_pack_engram \
     && install -m 0755 /src/build/g2m_engram_keeper /opt/gaudirun/bin/g2m_engram_keeper \
     && cp /src/build/tpc/*.o /opt/gaudirun/tpc/ \
-    && test "$(find /opt/gaudirun/tpc -maxdepth 1 -name '*.o' | wc -l)" -ge 181 \
+    && test "$(find /opt/gaudirun/tpc -maxdepth 1 -name '*.o' | wc -l)" -eq 241 \
     && cp /src/tools/scal-g2m.json \
           /src/tools/dsv41_ep4_eplb4.json \
           /src/tools/dsv41_ep4_placement.json \
           /opt/gaudirun/tools/ \
     && install -m 0755 /src/tools/pack_dsv41_g2w.py /opt/gaudirun/tools/pack_dsv41_g2w.py \
     && install -m 0755 /src/tools/extract_dsv41_vision.py /opt/gaudirun/tools/extract_dsv41_vision.py \
+    && install -m 0755 /src/tools/pack_mistral5_g2w.py /opt/gaudirun/tools/pack_mistral5_g2w.py \
+    && install -m 0755 /src/tools/extract_mistral5_vision.py /opt/gaudirun/tools/extract_mistral5_vision.py \
     && cp /src/tools/vision_sidecar/*.py \
           /src/tools/vision_sidecar/requirements.txt \
           /src/tools/vision_sidecar/pyproject.toml \

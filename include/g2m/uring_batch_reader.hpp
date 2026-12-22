@@ -1,6 +1,6 @@
 // Layer 2 model-agnostic zero-dependency Linux io_uring batch reader with O_DIRECT bounce pool
 // and automatic graceful fallback to pread() when io_uring or O_DIRECT is unavailable.
-// ZERO liburing dependency, ZERO model-specific symbols, ZERO MADV_HUGEPAGE, ZERO env vars.
+// ZERO liburing dependency, ZERO model-specific symbols, ZERO huge-page hints, ZERO env vars.
 #pragma once
 
 #include <cstddef>

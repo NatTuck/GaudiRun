@@ -11,25 +11,7 @@
 namespace g2m {
 namespace srv_detail {
 
-int server_env_int(const char* name, int def) {
-    const char* s = std::getenv(name);
-    return (s && *s) ? std::atoi(s) : def;
-}
-
-int64_t server_env_int64(const char* name, int64_t def) {
-    const char* s = std::getenv(name);
-    return (s && *s) ? std::atoll(s) : def;
-}
-
-std::string server_env_str(const char* name, const char* def) {
-    const char* s = std::getenv(name);
-    return (s && *s) ? std::string(s) : std::string(def);
-}
-
-double server_env_double(const char* name, double def) {
-    const char* s = std::getenv(name);
-    return (s && *s) ? std::atof(s) : def;
-}
+// server_env_* moved to apps/g2m_server_cli.cpp (libg2m_server_frontend.a)
 
 int server_replay_tail() {
     const int raw = server_env_int("G2M_DECODER_REPLAY_TAIL", 256);
@@ -186,7 +168,7 @@ void build_filtered_dist_span(const float* logits, size_t n, const SamplingParam
         }
     }
 
-    g2m::finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep);
+    g2m::finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep, sp.min_p);
 }
 
 void apply_penalties_sparse(float* vals, const int32_t* ids, size_t n, const SamplingParams& sp,
@@ -235,7 +217,7 @@ void build_filtered_dist_sparse(const float* vals, const int32_t* ids, size_t n,
             probs.emplace_back(p, ids[i]);
         }
     }
-    g2m::finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep);
+    g2m::finish_filtered_dist(probs, sum, sp.top_k, sp.top_p, out_sum, out_keep, sp.min_p);
 }
 
 void build_filtered_dist(const std::vector<float>& logits, const SamplingParams& sp,
@@ -848,7 +830,8 @@ int verify_dspark_stochastic_gen_tree(Dsv41Engine& engine,
                                       int slot_offset,
                                       GuidedDecoder* guided,
                                       GuidedMaskStats* gstats) {
-    const int n_slots = std::clamp(std::max(tree.n_nodes, tree.target_n), 1, 12);
+    const int req_k = std::clamp(std::max(tree.n_nodes, tree.target_n), 1, 12);
+    const int n_slots = (req_k > 8) ? 12 : ((req_k > 6) ? 8 : 6);
     const bool has_guided = (guided != nullptr && guided->active());
 
     if (allow_sparse_topk && !out_lps && sp.temperature > 1e-4f) {
@@ -1347,28 +1330,94 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
         }
     } else if (cmd == CMD_PREFIX_LOAD) {
         const bool match_r = single_dp || (rpc->pfx_owner_rank < 0) || (dp_r == rpc->pfx_owner_rank);
+        const bool allow_sharded_ag = (single_dp || rpc->pfx_owner_rank < 0);
+        const int ws = engine.config().world_size;
+        bool local_ok = true;
+        MmappedVlSpans vl_mm;
+        const std::vector<VlSpan>* bound_vl = nullptr;
+        const uint8_t* bptrs[kMaxRadixBlocks]{};
+        uint64_t bdevvas[kMaxRadixBlocks]{};
+        const uint8_t* cptr = nullptr;
         if (match_r) {
-            MmappedVlSpans vl_mm;
-            ScopedVlSpans vl_guard(engine, bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false));
-            if (rpc->pfx_use_radix) {
-                const uint8_t* bptrs[kMaxRadixBlocks];
-                for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
-                    bptrs[k] = pfx_pool.block_ptr_const(uint32_t(rpc->pfx_block_slots[k]));
+            try {
+                bound_vl = bind_rpc_vl_spans(vl_mm, 0, rpc->pfx_len, /*map_data=*/false);
+                if (rpc->pfx_use_radix) {
+                    for (int k = 0; k < rpc->pfx_num_blocks; ++k) {
+                        const uint32_t bsl = uint32_t(rpc->pfx_block_slots[k]);
+                        bptrs[k] = pfx_pool.block_ptr_const(bsl);
+                        bdevvas[k] = pfx_pool.block_dev_va(bsl);
+                    }
+                    cptr = pfx_pool.ckpt_ptr_const(uint32_t(rpc->pfx_ckpt_slot));
                 }
-                const uint8_t* cptr = pfx_pool.ckpt_ptr_const(uint32_t(rpc->pfx_ckpt_slot));
-                engine.restore_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
-                                        rpc->pfx_num_blocks, bptrs, cptr, size_t(rpc->pfx_ckpt_bytes),
-                                        rpc->pf_tokens, /*zero_copy_views=*/(rpc->pfx_shm_share != 0),
-                                        /*allow_sharded_ag=*/(single_dp || rpc->pfx_owner_rank < 0));
-            } else {
-                auto it = pfx_store.snapshots.find(rpc->pfx_cache_id);
-                if (it == pfx_store.snapshots.end())
-                    throw std::runtime_error("g2m_server: missing prefix cache snapshot on worker rank");
-                std::vector<int32_t> prefix_ids(rpc->pf_tokens, rpc->pf_tokens + it->second.prefix_len);
-                engine.reset_slot(rpc->pfx_slot);
-                engine.restore_kv_prefix(rpc->pfx_slot, it->second, prefix_ids);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[prefix_load] rank %d setup failed (falling back cleanly): %s\n", rank, e.what());
+                local_ok = false;
             }
-            if (is_dp_leader && rpc->pfx_slot >= 0 && rpc->pfx_slot < slots_per_rank && rpc->pf_guided_bind != 0) {
+        }
+        // When sharded HCCL AllGather may run inside restore_kv_radix, verify ALL ranks passed setup first
+        // so a single-rank VL/pool error never leaves healthy peers deadlocked in comm_->all_gather().
+        bool pre_all_ok = true;
+        if (rpc->pfx_use_radix && allow_sharded_ag && ws > 1 &&
+            !engine.host_kv_offload_enabled() && !engine.kv_paged_enabled()) {
+            rpc->pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
+            coord.barrier();
+            for (int r = 0; r < ws; ++r) {
+                if (rpc->pfx_load_rank_ok[r] == 0u) {
+                    pre_all_ok = false;
+                    break;
+                }
+            }
+            coord.barrier();
+        }
+        if (match_r && local_ok && pre_all_ok) {
+            try {
+                ScopedVlSpans vl_guard(engine, bound_vl);
+                if (rpc->pfx_use_radix) {
+                    engine.restore_kv_radix(rpc->pfx_slot, rpc->pfx_len, rpc->pfx_full_40l != 0,
+                                            rpc->pfx_num_blocks, bptrs, cptr, size_t(rpc->pfx_ckpt_bytes),
+                                            rpc->pf_tokens, /*zero_copy_views=*/(rpc->pfx_shm_share != 0),
+                                            /*allow_sharded_ag=*/allow_sharded_ag,
+                                            bdevvas);
+                } else {
+                    auto it = pfx_store.snapshots.find(rpc->pfx_cache_id);
+                    if (it == pfx_store.snapshots.end())
+                        throw std::runtime_error("g2m_server: missing prefix cache snapshot on worker rank");
+                    std::vector<int32_t> prefix_ids(rpc->pf_tokens, rpc->pf_tokens + it->second.prefix_len);
+                    engine.reset_slot(rpc->pfx_slot);
+                    engine.restore_kv_prefix(rpc->pfx_slot, it->second, prefix_ids);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[prefix_load] rank %d failed (falling back cleanly): %s\n", rank, e.what());
+                local_ok = false;
+            }
+        } else if (!pre_all_ok) {
+            local_ok = false;
+        }
+        rpc->pfx_load_rank_ok[rank] = local_ok ? 1u : 0u;
+        coord.barrier();
+        bool all_ok = true;
+        for (int r = 0; r < ws; ++r) {
+            if (rpc->pfx_load_rank_ok[r] == 0u) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) {
+            if (match_r) {
+                if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
+                    // Preserve pre-existing admission reservation when pfx_slot is an active request slot
+                    // (e.g. http_batch_prefill loading into pl.s before cold fallback); release fully on dummy_slot.
+                    if (rpc->pfx_slot == dummy_slot) {
+                        engine.kv_release(rpc->pfx_slot);
+                    } else {
+                        engine.kv_release_keep_reservation(rpc->pfx_slot);
+                    }
+                }
+                engine.reset_slot(rpc->pfx_slot);
+            }
+            if (rank == 0) rpc->pfx_load_ok = 0;
+        } else {
+            if (match_r && is_dp_leader && rpc->pfx_slot >= 0 && rpc->pfx_slot < slots_per_rank && rpc->pf_guided_bind != 0) {
                 const int s = rpc->pfx_slot;
                 if (rpc->pf_n_tokens > 0) {
                     slot_hist[s].reset_with_prompt(rpc->pf_tokens, rpc->pf_n_tokens);
@@ -1377,6 +1426,7 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
                 }
                 bind_guided_slot(s, rpc->pf_guided_spec, rpc->pf_guided_len);
             }
+            if (rank == 0) rpc->pfx_load_ok = 1;
         }
     } else if (cmd == CMD_PREFIX_EVICT) {
         if (rpc->pfx_use_radix) {

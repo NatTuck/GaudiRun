@@ -49,6 +49,10 @@ from video_pipeline import (  # noqa: E402
     VideoPipelineError,
     extract_video_frames,
 )
+from pixtral_model import (  # noqa: E402
+    PIXTRAL_MAX_TOKENS_CAP,
+    PixtralVisionEncoder,
+)
 from vision_model import (  # noqa: E402
     VISION_DEFAULT_MAX_TOKENS,
     VISION_MIN_PIXELS,
@@ -85,8 +89,29 @@ def parse_core_groups(spec: str) -> List[List[int]]:
     return groups
 
 
+# ---------- Bundle arch detection (G2MV0001 header only, no tensor payload) ----------
+def peek_bundle_meta(bundle_path: str) -> dict:
+    """Reads only the G2MV0001 JSON header to detect `arch` + `llm_hidden_dim`.
+
+    Defaults to the DeepSeek-V4.1 layout (`dsv41`, 5120) so legacy bundles stay 100% compatible.
+    """
+    meta: dict = {}
+    try:
+        with open(bundle_path, "rb") as f:
+            if f.read(8) == b"G2MV0001":
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen).decode("utf-8"))
+                meta = hdr.get("__metadata__") or {}
+    except Exception:
+        meta = {}
+    return {
+        "arch": str(meta.get("arch", "dsv41")),
+        "llm_hidden_dim": int(meta.get("llm_hidden_dim", 5120)),
+    }
+
+
 # ---------- Spawned AVX-512 worker process state ----------
-_W_ENCODER: DeepSeekVisionEncoder | None = None
+_W_ENCODER: DeepSeekVisionEncoder | PixtralVisionEncoder | None = None
 _W_CORES: List[int] = []
 _W_BARRIER: Any = None
 
@@ -126,17 +151,22 @@ def _worker_init(core_queue: Any, warmup_barrier: Any, bundle_path: str, compute
     except RuntimeError:
         pass
 
-    _W_ENCODER = DeepSeekVisionEncoder(
-        bundle_path,
-        compute_dtype=compute_dtype,
-        device="cpu",
-    )
+    arch = peek_bundle_meta(bundle_path)["arch"]
+    if arch == "mistral5_pixtral":
+        _W_ENCODER = PixtralVisionEncoder(bundle_path, compute_dtype=compute_dtype, device="cpu")
+    else:
+        _W_ENCODER = DeepSeekVisionEncoder(bundle_path, compute_dtype=compute_dtype, device="cpu")
     # Warm up the exact M=256 MKL AVX-512 GEMM chunk, all OpenMP threads, and FLASH SDPA before first burst
     try:
         from PIL import Image as _PILImage
         _warm_buf = io.BytesIO()
-        _PILImage.new("RGB", (252, 252), (128, 128, 128)).save(_warm_buf, format="PNG")
-        _W_ENCODER.encode_image_bytes(_warm_buf.getvalue(), max_n_token=64, min_pixels=252 * 252)
+        if arch == "mistral5_pixtral":
+            # Tiny 112x112 (4x4 LLM cells = 20 tokens) warmup keeps Pixtral startup fast
+            _PILImage.new("RGB", (112, 112), (128, 128, 128)).save(_warm_buf, format="PNG")
+            _W_ENCODER.encode_image_bytes(_warm_buf.getvalue(), max_n_token=64, min_pixels=0)
+        else:
+            _PILImage.new("RGB", (252, 252), (128, 128, 128)).save(_warm_buf, format="PNG")
+            _W_ENCODER.encode_image_bytes(_warm_buf.getvalue(), max_n_token=64, min_pixels=252 * 252)
     except Exception:
         pass
 
@@ -152,8 +182,12 @@ def _worker_encode_image(raw_bytes: bytes, max_n_token: int) -> Tuple[bytes, int
     """Worker entrypoint: decodes + encodes 1 image into raw BF16 bytes + metadata."""
     assert _W_ENCODER is not None
     import torch
-    # When max_n_token is small (e.g. video frames at 192..448 tokens), scale min_pixels softly
-    min_px = VISION_MIN_PIXELS if max_n_token >= 512 else min(VISION_MIN_PIXELS, max_n_token * 14 * 14 * 4)
+    if isinstance(_W_ENCODER, PixtralVisionEncoder):
+        # Pixtral has no min-pixel floor (never upscales small images)
+        min_px = 0
+    else:
+        # When max_n_token is small (e.g. video frames at 192..448 tokens), scale min_pixels softly
+        min_px = VISION_MIN_PIXELS if max_n_token >= 512 else min(VISION_MIN_PIXELS, max_n_token * 14 * 14 * 4)
     span_bf16, plan, span_sha256 = _W_ENCODER.encode_image_bytes(
         raw_bytes, max_n_token=max_n_token, min_pixels=min_px
     )
@@ -216,6 +250,9 @@ class VisionSidecarEngine:
     def __init__(self, args: argparse.Namespace):
         self.backend = args.backend
         self.bundle_path = args.bundle
+        _bmeta = peek_bundle_meta(self.bundle_path)
+        self.arch = _bmeta["arch"]
+        self.hidden_dim = _bmeta["llm_hidden_dim"]
         self.compute_dtype = args.dtype or ("bf16" if args.backend in ("spare-hpu", "remote-gpu") else "fp32")
         self.device = args.device or (
             "hpu" if args.backend == "spare-hpu" else ("cuda" if args.backend == "remote-gpu" else "cpu")
@@ -234,7 +271,7 @@ class VisionSidecarEngine:
         self.videos_encoded = 0
 
         self._pool: concurrent.futures.ProcessPoolExecutor | None = None
-        self._local_enc: DeepSeekVisionEncoder | None = None
+        self._local_enc: DeepSeekVisionEncoder | PixtralVisionEncoder | None = None
         self._local_enc_lock = threading.Lock()
         self.core_groups: List[List[int]] = []
 
@@ -259,6 +296,7 @@ class VisionSidecarEngine:
             uniq_pids = sorted(set(pids))
             print(
                 f"[vision_sidecar] local-cpu pool ready in {time.monotonic() - t0:.2f}s | "
+                f"arch={self.arch} hidden_dim={self.hidden_dim} "
                 f"workers={n_w} unique_pids={len(uniq_pids)} pids={uniq_pids} dtype={self.compute_dtype} "
                 f"core_groups={self.core_groups}",
                 flush=True,
@@ -270,12 +308,15 @@ class VisionSidecarEngine:
                 dev_str = self.device if self.device.startswith("cuda") else "cuda"
                 if not torch.cuda.is_available():
                     raise RuntimeError("CUDA is not available on this host")
-                self._local_enc = DeepSeekVisionEncoder(
+                enc_cls = (
+                    PixtralVisionEncoder if self.arch == "mistral5_pixtral" else DeepSeekVisionEncoder
+                )
+                self._local_enc = enc_cls(
                     self.bundle_path, compute_dtype=self.compute_dtype, device=dev_str
                 )
                 print(
                     f"[vision_sidecar] remote-gpu encoder ready in {time.monotonic() - t0:.2f}s on {dev_str} "
-                    f"(dtype={self.compute_dtype})",
+                    f"(arch={self.arch} dtype={self.compute_dtype})",
                     flush=True,
                 )
             except Exception as exc:
@@ -285,11 +326,15 @@ class VisionSidecarEngine:
             try:
                 import habana_frameworks.torch.core as htcore  # noqa: F401
                 dev_str = self.device if self.device.startswith("hpu") else "hpu"
-                self._local_enc = DeepSeekVisionEncoder(
+                enc_cls = (
+                    PixtralVisionEncoder if self.arch == "mistral5_pixtral" else DeepSeekVisionEncoder
+                )
+                self._local_enc = enc_cls(
                     self.bundle_path, compute_dtype="bf16", device=dev_str
                 )
                 print(
-                    f"[vision_sidecar] spare-hpu encoder ready in {time.monotonic() - t0:.2f}s on {dev_str}",
+                    f"[vision_sidecar] spare-hpu encoder ready in {time.monotonic() - t0:.2f}s on {dev_str} "
+                    f"(arch={self.arch})",
                     flush=True,
                 )
             except Exception as exc:
@@ -356,7 +401,10 @@ class VisionSidecarEngine:
                 with self._local_enc_lock:
                     for idx, key in zip(miss_indices, miss_keys):
                         raw, max_tok = items[idx]
-                        min_px = VISION_MIN_PIXELS if max_tok >= 512 else min(VISION_MIN_PIXELS, max_tok * 14 * 14 * 4)
+                        if isinstance(self._local_enc, PixtralVisionEncoder):
+                            min_px = 0
+                        else:
+                            min_px = VISION_MIN_PIXELS if max_tok >= 512 else min(VISION_MIN_PIXELS, max_tok * 14 * 14 * 4)
                         span_bf16, plan, span_sha = self._local_enc.encode_image_bytes(
                             raw, max_n_token=int(max_tok), min_pixels=min_px
                         )
@@ -420,12 +468,14 @@ class VisionSidecarEngine:
         if len(specs) > MAX_IMAGES_PER_REQ:
             raise ValueError(f"Too many images in one request ({len(specs)} > {MAX_IMAGES_PER_REQ})")
         t0 = time.monotonic()
+        # Pixtral supports the full 55x55 grid (55 * 56 = 3080 tokens); DSV4.1 keeps the 2048 cap
+        max_tok_cap = PIXTRAL_MAX_TOKENS_CAP if self.arch == "mistral5_pixtral" else 2048
         decoded: List[Tuple[bytes, int]] = []
         for sp in specs:
             if not isinstance(sp, dict) or not sp.get("url"):
                 raise ValueError("Each image entry must provide a non-empty 'url'")
             max_tok = int(sp.get("max_n_token", VISION_DEFAULT_MAX_TOKENS))
-            max_tok = max(64, min(2048, max_tok))
+            max_tok = max(64, min(max_tok_cap, max_tok))
             raw = decode_media_url(
                 str(sp["url"]), expected_kind="image", max_bytes=self.max_image_bytes, timeout_s=self.fetch_timeout
             )
@@ -518,6 +568,8 @@ class VisionSidecarEngine:
             "status": "ok",
             "pid": os.getpid(),
             "backend": self.backend,
+            "arch": self.arch,
+            "hidden_dim": self.hidden_dim,
             "device": self.device,
             "dtype": self.compute_dtype,
             "workers": len(self.core_groups) if self.backend == "local-cpu" else 1,
@@ -540,14 +592,28 @@ def _make_handler(engine: VisionSidecarEngine):
             # Keep logs quiet on normal traffic; errors are returned in JSON
             return
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, code: int, payload: dict[str, Any]) -> bool:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        @staticmethod
+        def _extract_shm_paths(resp: dict[str, Any]) -> list[str]:
+            paths: list[str] = []
+            if isinstance(resp.get("shm_path"), str) and resp["shm_path"]:
+                paths.append(resp["shm_path"])
+            for sp in resp.get("spans", []) or []:
+                if isinstance(sp, dict) and isinstance(sp.get("shm_path"), str) and sp["shm_path"]:
+                    paths.append(sp["shm_path"])
+            return paths
 
         def _read_json(self) -> dict[str, Any]:
             cl_hdr = self.headers.get("Content-Length")
@@ -576,16 +642,25 @@ def _make_handler(engine: VisionSidecarEngine):
                     transport = str(body.get("transport", "shm"))
                     resp = engine.encode_images_req([body], transport=transport)
                     span = resp["spans"][0]
-                    self._send_json(200, {"ok": True, **span, "elapsed_ms": resp["elapsed_ms"]})
+                    if not self._send_json(200, {"ok": True, **span, "elapsed_ms": resp["elapsed_ms"]}):
+                        paths = self._extract_shm_paths(resp)
+                        if paths:
+                            engine.shm_pool.release(paths)
                     return
                 if route == "/encode_images":
                     transport = str(body.get("transport", "shm"))
                     resp = engine.encode_images_req(body.get("images", []), transport=transport)
-                    self._send_json(200, resp)
+                    if not self._send_json(200, resp):
+                        paths = self._extract_shm_paths(resp)
+                        if paths:
+                            engine.shm_pool.release(paths)
                     return
                 if route == "/encode_video":
                     resp = engine.encode_video_req(body)
-                    self._send_json(200, resp)
+                    if not self._send_json(200, resp):
+                        paths = self._extract_shm_paths(resp)
+                        if paths:
+                            engine.shm_pool.release(paths)
                     return
                 if route == "/release":
                     paths = body.get("shm_paths", [])
@@ -637,7 +712,7 @@ def main() -> int:
     ap.add_argument("--unix-socket", default="/tmp/g2m_vision.sock")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
-    ap.add_argument("--cache-mb", type=int, default=512)
+    ap.add_argument("--cache-mb", type=int, default=1024)
     ap.add_argument("--shm-dir", default="/dev/shm")
     ap.add_argument("--shm-ttl", type=float, default=600.0)
     ap.add_argument("--shm-cap-mb", type=int, default=2048)

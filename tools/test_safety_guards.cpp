@@ -7,7 +7,7 @@
 #include "g2m/kv_trace.hpp"
 #include "g2m/mme_selector_guards.hpp"
 #include "g2m/numa_thread_pool.hpp"
-#include "g2m/phase4a_control_laws.hpp"
+#include "g2m/dsv41_control_laws.hpp"
 #include "g2m/prefix_radix_cache.hpp"
 #include "g2m/prompt_lookup.hpp"
 #include "g2m/spec_sampling.hpp"
@@ -133,7 +133,7 @@ void test_flight_recorder() {
     fr.configure(cfg);
 
     for (uint32_t i = 0; i < 1100; ++i) {
-        fr.record(FlightKind::DSparkDp, 8, i + 1, 1500 + i, 82.5, 0);
+        fr.record(FlightKind::SpecDecodeDp, 8, i + 1, 1500 + i, 82.5, 0);
     }
     const auto all = fr.snapshot_since(0);
     check(fr.total_recorded() == 1100, "flight recorder counts total frames");
@@ -354,6 +354,48 @@ void test_phase4a_control_laws() {
           "Dual-mode prefill: Parked 512K + 256 tok short resume uses compact remap (0 big borrow)");
     check(BorrowAndParkPolicy::should_borrow_prefill_stage(32768, 4096),
           "Dual-mode prefill: long continuation >=2048 borrows full-resident PrefillStage");
+}
+
+void test_spec_batch_hysteresis() {
+    using namespace g2m;
+    SpecBatchHysteresis h;
+    // 1. Initial B=1..5 allowed, B=0 and B=6 denied immediately (0-step scale-out).
+    check(!h.allow_mtp(0), "SpecBatchHysteresis: B=0 denied");
+    for (int b = 1; b <= 5; ++b) {
+        check(h.allow_mtp(b), "SpecBatchHysteresis: initial B<=5 allowed");
+    }
+    check(!h.allow_mtp(6), "SpecBatchHysteresis: B=6 scale-out denied immediately");
+    check(h.in_high_batch, "SpecBatchHysteresis: enters in_high_batch on B=6");
+    // 2. Returning to B=4 requires 2 consecutive steps (cooldown).
+    check(!h.allow_mtp(4), "SpecBatchHysteresis: scale-in step 1 denied (cooldown)");
+    check(h.allow_mtp(4), "SpecBatchHysteresis: scale-in step 2 allowed");
+    check(!h.in_high_batch, "SpecBatchHysteresis: exits in_high_batch after cooldown");
+    // 3. Low acceptance (1.0 emitted/step) triggers bypass after 4 consecutive steps < 1.4.
+    for (int i = 0; i < 3; ++i) h.record_accept(1.0);
+    check(h.bypass_remaining == 0, "SpecBatchHysteresis: 3 low-accept steps do not bypass yet");
+    h.record_accept(1.0);
+    check(h.bypass_remaining == SpecBatchHysteresis::kBypassProbeSteps && h.in_probe,
+          "SpecBatchHysteresis: 4th low-accept step arms 8-step bypass + probe");
+    for (int i = 0; i < SpecBatchHysteresis::kBypassProbeSteps; ++i) {
+        check(!h.allow_mtp(1), "SpecBatchHysteresis: bypass denies MTP");
+    }
+    check(h.allow_mtp(1) && h.in_probe, "SpecBatchHysteresis: 9th call permits probe while in_probe remains true");
+    // 4a. Failed probe re-arms 8-step bypass and keeps in_probe armed for next retry.
+    h.record_accept(1.0);
+    check(h.in_probe && h.bypass_remaining == SpecBatchHysteresis::kBypassProbeSteps,
+          "SpecBatchHysteresis: failed probe re-arms bypass with in_probe");
+    for (int i = 0; i < SpecBatchHysteresis::kBypassProbeSteps; ++i) check(!h.allow_mtp(1), "SpecBatchHysteresis: re-bypass");
+    check(h.allow_mtp(1) && h.in_probe, "SpecBatchHysteresis: probe retry allowed");
+    // 4b. Successful probe restores MTP and resets accept_ema.
+    h.record_accept(2.8);
+    check(!h.in_probe && h.bypass_remaining == 0 && h.accept_ema == 2.8,
+          "SpecBatchHysteresis: successful probe restores MTP and accept_ema");
+    // 5. Configurable max_mtp_batch=4 denies B=5 and reset() preserves config.
+    h.max_mtp_batch = 4;
+    h.reset();
+    check(h.max_mtp_batch == 4, "SpecBatchHysteresis: reset preserves max_mtp_batch");
+    check(h.allow_mtp(4), "SpecBatchHysteresis: B=4 allowed when max=4");
+    check(!h.allow_mtp(5), "SpecBatchHysteresis: B=5 denied when max=4");
 }
 
 void test_numa_thread_pool() {
@@ -587,17 +629,25 @@ void test_phase4a_w2_three_region() {
         check(wr_true_ok,
               "P0 R_dec=4096: start_pos=32768 with delta=128/512/1038/2047/2048 borrows PrefillStage");
 
-        // start_pos=4000 <= R_dec starts linear inside Decode: short delta uses Decode remap, >=2048 borrows.
-        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 512, 4096, 1048576),
-              "P0 R_dec=4096: linear start_pos=4000, delta=512 (total=4512 > R_dec) stays in Decode remap");
+        // start_pos=4000, delta=512 (total=4512 > R_dec=4096) straddles R_dec with delta>=128 -> borrows PrefillStage (P1-6).
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 512, 4096, 1048576),
+              "P1-6 R_dec=4096: straddling start_pos=4000, delta=512 (total=4512 > R_dec) borrows PrefillStage");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 127, 4096, 1048576),
+              "P1-6 R_dec=4096: straddling start_pos=4000, delta=127 (<128) stays in Decode remap");
         check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(4000, 2048, 4096, 1048576),
               "P0 R_dec=4096: linear start_pos=4000, delta=2048 (>=2048) borrows PrefillStage");
 
         // R_dec = 65536, stage_max_seq = 1048576 (Issue #5 64K regression boundary matrix)
         check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(60000, 1038, 65536, 1048576),
               "P0 R_dec=65536: start_pos=60000, delta=1038 (total=61038 <= R_dec) stays in Decode");
-        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65536, 1038, 65536, 1048576),
-              "P0 R_dec=65536: start_pos=65536 (==R_dec), delta=1038 stays in Decode remap (not past R_dec)");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65000, 1038, 65536, 1048576),
+              "P1-6 R_dec=65536: 64K-straddling start_pos=65000, delta=1038 (total=66038 > R_dec) borrows PrefillStage");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65536, 1038, 65536, 1048576),
+              "P1-6 R_dec=65536: start_pos=65536 (==R_dec), delta=1038 borrows PrefillStage");
+        check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65536, 128, 65536, 1048576),
+              "P1-6 R_dec=65536: start_pos=65536 (==R_dec), delta=128 borrows PrefillStage");
+        check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65536, 127, 65536, 1048576),
+              "P1-6 R_dec=65536: start_pos=65536 (==R_dec), delta=127 (<128) stays in Decode remap");
         check(!BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65538, 127, 65536, 1048576),
               "P0 R_dec=65536: start_pos=65538, delta=127 (<128) stays in wrapped Decode remap");
         check(BorrowAndParkPolicy::should_borrow_prefill_stage_w2(65538, 128, 65536, 1048576),
@@ -5401,6 +5451,7 @@ int main(int argc, char** argv) {
     test_phase4a_fail_closed_guards();
     test_kv_trace_and_moe_hist(dump_path);
     test_phase4a_control_laws();
+    test_spec_batch_hysteresis();
     test_phase4a_w2_three_region();
     test_dsv41_max_prefill_clamp_and_hbm_budget();
     test_kv_pages_w3();

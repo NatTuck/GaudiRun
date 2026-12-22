@@ -1,15 +1,44 @@
-// g2m_server_cli.cpp: CLI argument parser, chat template wrappers, JSON escaping, and per-rank telemetry publish.
-#include "g2m_server_internal.hpp"
+// g2m_server_cli.cpp: Model-agnostic CLI argument parser, env helpers, and JSON utilities
+// compiled into libg2m_server_frontend.a (ZERO model-specific dependencies).
+#include "g2m/serving_frontend.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace g2m {
-namespace srv_detail {
+
+int server_env_int(const char* name, int def) {
+    const char* s = std::getenv(name);
+    return (s && *s) ? std::atoi(s) : def;
+}
+
+int64_t server_env_int64(const char* name, int64_t def) {
+    const char* s = std::getenv(name);
+    return (s && *s) ? std::atoll(s) : def;
+}
+
+std::string server_env_str(const char* name, const char* def) {
+    const char* s = std::getenv(name);
+    return (s && *s) ? std::string(s) : std::string(def);
+}
+
+double server_env_double(const char* name, double def) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return def;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || !std::isfinite(v)) return def;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
+    return (*end == '\0') ? v : def;
+}
 
 void append_json_escaped_ascii(std::string& dst, std::string_view s) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -66,51 +95,70 @@ void append_json_escaped_ascii(std::string& dst, std::string_view s) {
     }
 }
 
+namespace {
+
+bool parse_strict_int(const char* s, int& out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') return false;
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_strict_int64(const char* s, int64_t& out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+bool parse_strict_double(const char* s, double& out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parse_strict_bool01(const char* s, bool& out) {
+    if (!s) return false;
+    if (s[0] == '0' && s[1] == '\0') { out = false; return true; }
+    if (s[0] == '1' && s[1] == '\0') { out = true; return true; }
+    return false;
+}
+
+}  // namespace
+
 std::vector<int> parse_modules(const std::string& s) {
+    if (s.empty()) {
+        throw std::invalid_argument("empty module list");
+    }
     std::vector<int> out;
-    std::stringstream ss(s);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) out.push_back(std::stoi(tok));
+    std::unordered_set<int> seen;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = s.find(',', start);
+        const std::string tok = (comma == std::string::npos) ? s.substr(start) : s.substr(start, comma - start);
+        int mod_id = -1;
+        if (!parse_strict_int(tok.c_str(), mod_id) || mod_id < 0 || mod_id >= 64) {
+            throw std::invalid_argument("invalid module id '" + tok + "' (expected integer in [0, 63])");
+        }
+        if (!seen.insert(mod_id).second) {
+            throw std::invalid_argument("duplicate module id " + std::to_string(mod_id));
+        }
+        out.push_back(mod_id);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
     }
     return out;
-}
-
-std::string format_deepseek_chat(const ojson& messages, const ojson* tools, const ojson* response_format,
-                                 const Tokenizer& tok, bool enable_thinking, int reasoning_effort,
-                                 const std::string& tool_choice_mode, const std::string& forced_tool_name,
-                                 bool parallel_tool_calls) {
-    dsv41_codec::ChatEncodeOptions opt;
-    opt.enable_thinking = enable_thinking;
-    opt.reasoning_effort = reasoning_effort;
-    opt.drop_thinking = true;
-    opt.add_bos = (tok.token_id("<｜begin▁of▁sentence｜>") >= 0);
-    opt.has_ds_user = (tok.token_id("<｜User｜>") >= 0);
-    opt.has_ds_sys = (tok.token_id("<｜System｜>") >= 0);
-    opt.has_think = (opt.has_ds_user && tok.token_id("</think>") >= 0);
-    opt.tool_choice_mode = tool_choice_mode;
-    opt.forced_tool_name = forced_tool_name;
-    opt.parallel_tool_calls = parallel_tool_calls;
-    return dsv41_codec::encode_dsv41_chat(messages, tools, response_format, opt);
-}
-
-dsv41_codec::VlEncodedChat format_deepseek_chat_vl(const ojson& messages, const ojson* tools,
-                                                   const ojson* response_format, const Tokenizer& tok,
-                                                   bool enable_thinking, int reasoning_effort,
-                                                   const std::string& tool_choice_mode,
-                                                   const std::string& forced_tool_name, bool parallel_tool_calls) {
-    dsv41_codec::ChatEncodeOptions opt;
-    opt.enable_thinking = enable_thinking;
-    opt.reasoning_effort = reasoning_effort;
-    opt.drop_thinking = true;
-    opt.add_bos = (tok.token_id("<｜begin▁of▁sentence｜>") >= 0);
-    opt.has_ds_user = (tok.token_id("<｜User｜>") >= 0);
-    opt.has_ds_sys = (tok.token_id("<｜System｜>") >= 0);
-    opt.has_think = (opt.has_ds_user && tok.token_id("</think>") >= 0);
-    opt.tool_choice_mode = tool_choice_mode;
-    opt.forced_tool_name = forced_tool_name;
-    opt.parallel_tool_calls = parallel_tool_calls;
-    return dsv41_codec::encode_dsv41_chat_vl(messages, tools, response_format, opt);
 }
 
 int round_bucket(int max_slot_plus_1, int slots_per_rank) {
@@ -129,25 +177,6 @@ int round_bucket(int max_slot_plus_1, int slots_per_rank) {
     return max_b;
 }
 
-void publish_rank_telemetry(const Dsv41Engine& engine, int rank, ServerRpcBoard* rpc) {
-    if (!rpc || rank < 0 || rank >= kMaxRanks) return;
-    const auto hb = engine.hbm_breakdown();
-    const KvBudgetInfo kb = engine.kv_budget();
-    if (engine.kv_paged_enabled() || engine.host_kv_offload_enabled()) {
-        rpc->rank_admit_free[rank] = kb.admission_free_pages;
-        rpc->rank_host_priv[rank] = kb.host_private_bytes;
-    }
-    rpc->rank_synapse_total_bytes[rank] = hb.synapse_total_bytes;
-    rpc->rank_synapse_free_bytes[rank] = hb.synapse_free_bytes;
-    rpc->rank_code_pool_used[rank] = hb.code_pool_used_bytes;
-    rpc->rank_code_pool_cap[rank] = hb.code_pool_cap_bytes;
-    rpc->rank_code_pool_evictions[rank] = engine.code_pool_eviction_count();
-    rpc->rank_kv_pool_total_frames[rank] = uint64_t(std::max(0, kb.total_frames));
-    rpc->rank_kv_pool_used_frames[rank] = uint64_t(std::max(0, kb.total_frames - kb.free_frames));
-    rpc->rank_dp_residency_mask[rank] = engine.dp_plan_residency_mask();
-    rpc->rank_telemetry_valid[rank] = 1;
-}
-
 bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) {
     exit_code = 0;
     for (int i = 1; i < argc; ++i) {
@@ -156,14 +185,23 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             std::printf(
                 "Usage: %s [OPTIONS]\n"
                 "\n"
-                "GaudiRun (g2m_server) - Standalone C++20 OpenAI inference server for 4x/8x Intel Gaudi2.\n"
+                "GaudiRun (g2m_server) - Standalone C++20 OpenAI inference server for Intel Gaudi2.\n"
                 "\n"
                 "Core paths & topology:\n"
+                "  --arch auto|dsv41|mistral5     Model architecture selector (default: auto)\n"
                 "  --modules LIST                 Comma-separated Gaudi2 module IDs (default: 0,1,2,3,4,5,6,7)\n"
-                "  --ckpt DIR                     Model checkpoint directory (tokenizer + Engram safetensors)\n"
-                "  --weights DIR                  Packed .g2w weight shards (default: /dev/shm/g2m/dsv41_ep8)\n"
-                "  --engram-meta FILE             Engram metadata binary (default: /dev/shm/g2m/engram_meta.bin)\n"
-                "  --engram-pack PATH             Optional compact single-file lookup table (G2EP0001)\n"
+                "  --ckpt DIR                     Model checkpoint directory (tokenizer + metadata)\n"
+                "  --weights DIR                  Packed .g2w weight shards or file\n"
+                "  --engram-meta FILE             Auxiliary lookup metadata binary (model-specific)\n"
+                "  --mme-desc, --mme-desc-dir DIR Captured MME descriptor directory (default: ./mme_descs)\n"
+                "  --scal-cfg FILE                SCAL config JSON (auto-discovers tools/scal-g2m.json)\n"
+                "  --tpc-dir DIR                  Compiled TPC .o directory (auto-discovers ../tpc, ./tpc, build/tpc)\n"
+                "  --hcl-fp32                     FP32 MoE collectives for strict cross-rank parity\n"
+                "  --comm-backend hcl|native      Collective transport backend (default: hcl)\n"
+                "  --ep8-dyn-replicas N           Dynamic EP replica count: -1(auto), 0, 4, 8\n"
+                "\n"
+                "Host table cache (auxiliary lookup tables, model-specific, optional):\n"
+                "  --engram-pack PATH             Optional compact single-file lookup table\n"
                 "  --engram-residency MODE        Host RAM residency: auto|off|prewarm|mlock|mlock-strict (default: auto)\n"
                 "  --engram-residency-reserve-gb N  Reserve host RAM headroom in GiB (default: 32)\n"
                 "  --engram-min-residency F       Watchdog mincore() rewarm threshold [0..1] (default: 0.95)\n"
@@ -172,199 +210,347 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 "  --engram-io-engine MODE        NVMe IO engine: auto|uring|pread (default: auto)\n"
                 "  --engram-direct-io MODE        O_DIRECT mode: auto|on|off (default: auto)\n"
                 "  --engram-io-qd N               Per-worker io_uring queue depth [0..256] (0=auto, default: 0)\n"
-                "  --mme-desc DIR                 Captured MME descriptor directory (default: ./mme_descs)\n"
-                "  --scal-cfg FILE                SCAL config JSON (auto-discovers tools/scal-g2m.json)\n"
-                "  --tpc-dir DIR                  Compiled TPC .o directory (auto-discovers ../tpc, ./tpc, build/tpc)\n"
                 "\n"
                 "Serving & context:\n"
                 "  --host ADDR                    Bind address (default: 0.0.0.0)\n"
                 "  --port PORT                    HTTP listen port (default: 8080)\n"
-                "  --model-name NAME              Served OpenAI model ID (default: DeepSeek-V4.1-Flash)\n"
+                "  --model-name NAME              Served OpenAI model ID\n"
                 "  --api-key KEY                  Optional Bearer API key (or G2M_API_KEY env)\n"
                 "  --profile interactive|throughput  Serving topology profile (default: interactive)\n"
                 "  --max-seq-len N                Max context length, up to 1048576 (default: 32768)\n"
                 "  --max-prefill N                Non-SP4 prefill chunk cap [2..256] (default: 256; DSV4.1 SP4 auto-scales to 2048/rank)\n"
                 "  --max-slots N                  Max concurrent slots per rank [1..%d] (default: %d)\n"
-                "  --kv-paged 0|1                 Paged KV + host-RAM offload toggle (default: auto)\n"
-                "  --smart-dyn-k MODE             Adaptive speculation: auto|off|fixed1..fixed6 (default: auto)\n"
-                "  --prompt-lookup 0|1            Suffix-matching Prompt Lookup (default: 1)\n"
-                "  --guided-decoding 0|1          Zero-slowdown Guided JSON/Schema FSM (default: 1)\n"
-                "  --hcl-fp32                     FP32 MoE collectives for strict cross-rank parity\n"
+                "  --max-queue N                  Max pending HTTP requests in queue (default: 64)\n"
+                "  --default-max-tokens N         Default completion token limit (default: 32768)\n"
+                "  --keepalive-sec N              SSE keepalive comment interval in seconds (default: 10)\n"
+                "  --coalesce-ms N                Scheduler batch coalescing window in ms (default: 2)\n"
+                "  --chunk-active-slice-toks N    Active prefill chunk slice cap (0 = auto)\n"
+                "  --max-decompress-mb N          HTTP payload / gzip / zstd decompression cap [1..512] (default: 64)\n"
                 "\n"
-                "Prefix cache & multimodal sidecar:\n"
+                "Speculative decoding & guided output:\n"
+                "  --drafter none|dspark|dfly2    Speculative drafter selector\n"
+                "  --dspark / --no-dspark         Enable or disable built-in speculative drafter\n"
+                "  --dfly2-dir DIR                External drafter weight directory\n"
+                "  --dfly2-topk N                 External drafter top-k candidates (default: 3)\n"
+                "  --smart-dyn-k MODE             Adaptive speculation: auto|off|fixed1..fixed6 (default: auto)\n"
+                "  --c1-tree-mode MODE            Single-stream tree mode: auto|n6|n8|n12|fixed6|fixed8|fixed12\n"
+                "  --fb128-mode auto|f2           Folded high-concurrency bucket mode (default: auto)\n"
+                "  --prompt-lookup 0|1            Suffix-matching Prompt Lookup (default: 1)\n"
+                "  --guided-decoding 0|1          Guided JSON/Schema/Tool FSM (default: 1)\n"
+                "\n"
+                "KV cache & prefix reuse:\n"
+                "  --kv-paged 0|1                 Paged KV + host-RAM offload toggle (default: auto)\n"
+                "  --host-kv-hbm-rows N           Per-slot hot HBM rows (power of 2 >= 1024; model-validated)\n"
+                "  --kv-trace FILE                Diagnostic KV trace output file (default: off)\n"
                 "  --prefix-cache-mb N            In-RAM /dev/shm radix prefix cache budget in MiB\n"
-                "  --prefix-disk-dir DIR          Optional persistent NVMe L2 prefix cache directory\n"
+                "  --prefix-shm-name NAME         POSIX shm segment name for prefix cache\n"
+                "  --prefix-peer-shm NAME         Mount peer read-only prefix shm segment (repeatable)\n"
+                "  --no-prefix-peer-auto          Disable automatic peer shm discovery\n"
+                "  --prefix-disk-dir DIR          Persistent NVMe L2 prefix cache directory\n"
                 "  --prefix-disk-max-mb N         Max NVMe L2 cache size in MiB (default: 16384)\n"
-                "  --vision-endpoint URL          Vision sidecar endpoint (e.g. unix:///tmp/g2m_vision.sock)\n"
+                "  --prefix-disk-async 0|1        Async NVMe L2 writes (default: 1)\n"
+                "  --prefix-disk-io-threads N     NVMe L2 IO thread count [1..16] (default: 4)\n"
+                "  --prefix-disk-fp-salt STR      Model-fingerprint salt for prefix disk cache\n"
+                "\n"
+                "Multimodal sidecar:\n"
+                "  --vision-endpoint URL          Vision endpoint: unix:///..., http://host:port, or hpu[:///path]\n"
                 "  --vision-fallback-endpoint URL Automatic fallback vision sidecar endpoint\n"
-                "  --bias-vl FILE                 Optional 60 KiB VL routing bias (auto when vision enabled)\n"
+                "  --bias-vl FILE                 Optional vision routing bias file\n"
                 "  --vision-timeout-ms N          Vision sidecar request timeout in ms (default: 180000)\n"
-                "  --shutdown-timeout-sec N       Graceful /dev/accel teardown timeout [1..120] (default: 30)\n"
+                "\n"
+                "Reliability, diagnostics & shutdown:\n"
+                "  --flight-recorder FILE         Flight recorder ring-buffer dump path\n"
+                "  --circuit-breaker              Enable degeneration loop circuit breaker\n"
+                "  --cb-max-cycles N              Circuit breaker max repetition cycles (default: 3)\n"
+                "  --cb-min-span N                Circuit breaker min span tokens (default: 32)\n"
+                "  --cb-max-nudges N              Circuit breaker max nudges before stop (default: 0)\n"
+                "  --cb-snapshot FILE             Circuit breaker snapshot dump path\n"
+                "  --shutdown-timeout-sec N       Graceful device teardown timeout [1..120] (default: 30)\n"
+                "  --roce-sysfs-dir DIR           InfiniBand/RoCE sysfs root (default: /sys/class/infiniband)\n"
                 "  -h, --help                     Show this help message and exit\n",
-                argv[0], kMaxSlotsPerRank, kDefaultSlotsPerRank);
+                argv[0], kFrontendMaxSlotsPerRank, kFrontendDefaultSlotsPerRank);
             exit_code = 0;
             return false;
         }
-        if (a == "--modules" && i + 1 < argc) args.modules = parse_modules(argv[++i]);
-        else if (a == "--weights" && i + 1 < argc) args.weight_dir = argv[++i];
-        else if (a == "--ckpt" && i + 1 < argc) args.ckpt_dir = argv[++i];
-        else if (a == "--engram-meta" && i + 1 < argc) args.engram_meta = argv[++i];
-        else if (a == "--engram-pack" && i + 1 < argc) args.engram_pack_path = argv[++i];
-        else if (a == "--engram-residency" && i + 1 < argc) {
-            std::string v = argv[++i];
+        auto require_val = [&](const char* flag_name, const char* hint = "a value") -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: %s requires %s\n", flag_name, hint);
+                exit_code = 2;
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        auto parse_int_flag = [&](const char* flag_name, int& dst, int lo, int hi) -> bool {
+            const char* raw = require_val(flag_name, "an integer");
+            if (!raw) return false;
+            int v = 0;
+            if (!parse_strict_int(raw, v) || v < lo || v > hi) {
+                std::fprintf(stderr, "FATAL: invalid %s '%s' (expected integer in [%d, %d])\n",
+                             flag_name, raw, lo, hi);
+                exit_code = 2;
+                return false;
+            }
+            dst = v;
+            return true;
+        };
+        auto parse_i64_flag = [&](const char* flag_name, int64_t& dst, int64_t lo, int64_t hi) -> bool {
+            const char* raw = require_val(flag_name, "an integer");
+            if (!raw) return false;
+            int64_t v = 0;
+            if (!parse_strict_int64(raw, v) || v < lo || v > hi) {
+                std::fprintf(stderr, "FATAL: invalid %s '%s' (expected integer in [%lld, %lld])\n",
+                             flag_name, raw, static_cast<long long>(lo), static_cast<long long>(hi));
+                exit_code = 2;
+                return false;
+            }
+            dst = v;
+            return true;
+        };
+        auto parse_bool01_flag = [&](const char* flag_name, bool& dst) -> bool {
+            const char* raw = require_val(flag_name, "0 or 1");
+            if (!raw) return false;
+            if (!parse_strict_bool01(raw, dst)) {
+                std::fprintf(stderr, "FATAL: invalid %s '%s' (expected 0 or 1)\n", flag_name, raw);
+                exit_code = 2;
+                return false;
+            }
+            return true;
+        };
+
+        if (a == "--arch") {
+            const char* raw = require_val("--arch", "auto|dsv41|mistral5");
+            if (!raw) return false;
+            std::string v = raw;
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (v != "auto" && v != "off" && v != "prewarm" && v != "mlock" && v != "mlock-strict" && v != "mlock_strict") {
+            if (v != "auto" && v != "dsv41" && v != "mistral5") {
+                std::fprintf(stderr, "FATAL: invalid --arch '%s' (expected auto|dsv41|mistral5)\n", v.c_str());
+                exit_code = 2;
+                return false;
+            }
+            args.arch = v;
+        }
+        else if (a == "--modules") {
+            const char* raw = require_val("--modules", "comma-separated module IDs");
+            if (!raw) return false;
+            try {
+                args.modules = parse_modules(raw);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "FATAL: invalid --modules '%s': %s\n", raw, e.what());
+                exit_code = 2;
+                return false;
+            }
+        }
+        else if (a == "--weights") {
+            const char* raw = require_val("--weights", "a path");
+            if (!raw) return false;
+            args.weight_dir = raw;
+        }
+        else if (a == "--ckpt") {
+            const char* raw = require_val("--ckpt", "a directory");
+            if (!raw) return false;
+            args.ckpt_dir = raw;
+        }
+        else if (a == "--engram-meta") {
+            const char* raw = require_val("--engram-meta", "a file path");
+            if (!raw) return false;
+            args.engram_meta = raw;
+        }
+        else if (a == "--engram-pack") {
+            const char* raw = require_val("--engram-pack", "a path");
+            if (!raw) return false;
+            args.table_cache.pack_path = raw;
+        }
+        else if (a == "--engram-residency") {
+            const char* raw = require_val("--engram-residency", "auto|off|prewarm|mlock|mlock-strict");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "auto" && v != "off" && v != "prewarm" && v != "mlock" && v != "mlock-strict" &&
+                v != "mlock_strict") {
                 std::fprintf(stderr, "FATAL: invalid --engram-residency '%s'\n", v.c_str());
                 exit_code = 2;
                 return false;
             }
-            args.engram_residency = v;
+            args.table_cache.residency = v;
         }
-        else if (a == "--engram-residency-reserve-gb" && i + 1 < argc) {
-            const int v = std::atoi(argv[++i]);
-            if (v < 0) {
-                std::fprintf(stderr, "FATAL: --engram-residency-reserve-gb must be >= 0\n");
+        else if (a == "--engram-residency-reserve-gb") {
+            if (!parse_int_flag("--engram-residency-reserve-gb", args.table_cache.residency_reserve_gb, 0, 1048576))
+                return false;
+        }
+        else if (a == "--engram-min-residency") {
+            const char* raw = require_val("--engram-min-residency", "a finite value in [0, 1]");
+            if (!raw) return false;
+            double v = 0.0;
+            if (!parse_strict_double(raw, v) || v < 0.0 || v > 1.0) {
+                std::fprintf(stderr, "FATAL: --engram-min-residency '%s' must be a finite number in [0, 1]\n", raw);
                 exit_code = 2;
                 return false;
             }
-            args.engram_residency_reserve_gb = v;
+            args.table_cache.min_residency = v;
         }
-        else if (a == "--engram-min-residency" && i + 1 < argc) {
-            const double v = std::atof(argv[++i]);
-            if (v < 0.0 || v > 1.0) {
-                std::fprintf(stderr, "FATAL: --engram-min-residency must be in [0, 1]\n");
+        else if (a == "--engram-cache-gb") {
+            const char* raw = require_val("--engram-cache-gb", "a finite value >= 0");
+            if (!raw) return false;
+            double v = 0.0;
+            if (!parse_strict_double(raw, v) || v < 0.0) {
+                std::fprintf(stderr, "FATAL: --engram-cache-gb '%s' must be a finite number >= 0\n", raw);
                 exit_code = 2;
                 return false;
             }
-            args.engram_min_residency = v;
+            args.table_cache.cache_gb = v;
         }
-        else if (a == "--engram-cache-gb" && i + 1 < argc) {
-            const double v = std::atof(argv[++i]);
-            if (v < 0.0) {
-                std::fprintf(stderr, "FATAL: --engram-cache-gb must be >= 0\n");
-                exit_code = 2;
-                return false;
-            }
-            args.engram_cache_gb = v;
+        else if (a == "--engram-cache-share") {
+            if (!parse_bool01_flag("--engram-cache-share", args.table_cache.cache_share)) return false;
         }
-        else if (a == "--engram-cache-share" && i + 1 < argc) args.engram_cache_share = (std::atoi(argv[++i]) != 0);
-        else if (a == "--engram-io-engine" && i + 1 < argc) {
-            std::string v = argv[++i];
+        else if (a == "--engram-io-engine") {
+            const char* raw = require_val("--engram-io-engine", "auto|uring|pread");
+            if (!raw) return false;
+            std::string v = raw;
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (v != "auto" && v != "uring" && v != "pread") {
                 std::fprintf(stderr, "FATAL: invalid --engram-io-engine '%s'\n", v.c_str());
                 exit_code = 2;
                 return false;
             }
-            args.engram_io_engine = v;
+            args.table_cache.io_engine = v;
         }
-        else if (a == "--engram-direct-io" && i + 1 < argc) {
-            std::string v = argv[++i];
+        else if (a == "--engram-direct-io") {
+            const char* raw = require_val("--engram-direct-io", "auto|on|off");
+            if (!raw) return false;
+            std::string v = raw;
             for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (v != "auto" && v != "on" && v != "off") {
                 std::fprintf(stderr, "FATAL: invalid --engram-direct-io '%s'\n", v.c_str());
                 exit_code = 2;
                 return false;
             }
-            args.engram_direct_io = v;
+            args.table_cache.direct_io = v;
         }
-        else if (a == "--engram-io-qd" && i + 1 < argc) {
-            const int v = std::atoi(argv[++i]);
-            if (v < 0 || v > 256) {
-                std::fprintf(stderr, "FATAL: --engram-io-qd must be in [0, 256] (0 = auto)\n");
-                exit_code = 2;
-                return false;
-            }
-            args.engram_io_qd = v;
+        else if (a == "--engram-io-qd") {
+            if (!parse_int_flag("--engram-io-qd", args.table_cache.io_qd, 0, 256)) return false;
         }
-        else if ((a == "--mme-desc" || a == "--mme-desc-dir") && i + 1 < argc) args.mme_desc_dir = argv[++i];
-        else if (a == "--scal-cfg" && i + 1 < argc) args.scal_cfg = argv[++i];
-        else if (a == "--tpc-dir" && i + 1 < argc) args.tpc_obj_dir = argv[++i];
-        else if (a == "--dfly2-dir" && i + 1 < argc) args.dfly2_dir = argv[++i];
-        else if (a == "--dfly2-topk" && i + 1 < argc) args.dfly2_topk = std::atoi(argv[++i]);
-        else if (a == "--drafter" && i + 1 < argc) {
-            const std::string d = argv[++i];
+        else if (a == "--mme-desc" || a == "--mme-desc-dir") {
+            const char* raw = require_val(a.c_str(), "a directory");
+            if (!raw) return false;
+            args.mme_desc_dir = raw;
+        }
+        else if (a == "--scal-cfg") {
+            const char* raw = require_val("--scal-cfg", "a file path");
+            if (!raw) return false;
+            args.scal_cfg = raw;
+        }
+        else if (a == "--tpc-dir") {
+            const char* raw = require_val("--tpc-dir", "a directory");
+            if (!raw) return false;
+            args.tpc_obj_dir = raw;
+        }
+        else if (a == "--dfly2-dir") {
+            const char* raw = require_val("--dfly2-dir", "a directory");
+            if (!raw) return false;
+            args.dfly2_dir = raw;
+        }
+        else if (a == "--dfly2-topk") {
+            if (!parse_int_flag("--dfly2-topk", args.dfly2_topk, 1, 64)) return false;
+        }
+        else if (a == "--drafter") {
+            const char* raw = require_val("--drafter", "none|dspark|dfly2");
+            if (!raw) return false;
+            std::string d = raw;
+            for (char& c : d) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (d == "none") { args.dspark = false; args.dfly2_dir.clear(); }
             else if (d == "dspark") { args.dspark = true; args.dfly2_dir.clear(); }
             else if (d == "dfly2") { args.dspark = true; if (args.dfly2_dir.empty()) args.dfly2_dir = "/dev/shm/g2m/dfly2_ep8"; }
+            else {
+                std::fprintf(stderr, "FATAL: invalid --drafter '%s' (expected none|dspark|dfly2)\n", raw);
+                exit_code = 2;
+                return false;
+            }
         }
-        else if (a == "--host" && i + 1 < argc) args.host = argv[++i];
-        else if (a == "--port" && i + 1 < argc) args.port = std::atoi(argv[++i]);
-        else if (a == "--model-name" && i + 1 < argc) args.served_name = argv[++i];
-        else if (a == "--api-key" && i + 1 < argc) args.api_key = argv[++i];
-        else if (a == "--max-seq-len" && i + 1 < argc) args.max_seq_len = std::atoi(argv[++i]);
+        else if (a == "--host") {
+            const char* raw = require_val("--host", "an address");
+            if (!raw) return false;
+            args.host = raw;
+        }
+        else if (a == "--port") {
+            if (!parse_int_flag("--port", args.port, 1, 65535)) return false;
+        }
+        else if (a == "--model-name") {
+            const char* raw = require_val("--model-name", "a model name");
+            if (!raw) return false;
+            args.served_name = raw;
+        }
+        else if (a == "--api-key") {
+            const char* raw = require_val("--api-key", "an API key");
+            if (!raw) return false;
+            args.api_key = raw;
+        }
+        else if (a == "--max-seq-len") {
+            if (!parse_int_flag("--max-seq-len", args.max_seq_len, 1, 1048576)) return false;
+        }
         else if (a == "--max-prefill") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --max-prefill requires a positive integer\n");
-                exit_code = 2;
-                return false;
-            }
-            const int v = std::atoi(argv[++i]);
-            if (v < 1) {
-                std::fprintf(stderr, "FATAL: --max-prefill requires a positive integer\n");
-                exit_code = 2;
-                return false;
-            }
-            args.max_prefill = v;
+            if (!parse_int_flag("--max-prefill", args.max_prefill, 1, 65536)) return false;
         }
         else if (a == "--max-slots") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --max-slots requires an integer in [1, %d]\n", kMaxSlotsPerRank);
-                exit_code = 2;
-                return false;
-            }
-            const int v = std::atoi(argv[++i]);
-            if (v < 1 || v > kMaxSlotsPerRank) {
-                std::fprintf(stderr, "FATAL: invalid --max-slots %d (Wave 5b supported range is [1, %d])\n",
-                             v, kMaxSlotsPerRank);
-                exit_code = 2;
-                return false;
-            }
-            args.max_slots = v;
+            if (!parse_int_flag("--max-slots", args.max_slots, 1, kFrontendMaxSlotsPerRank)) return false;
         }
-        else if (a == "--max-queue" && i + 1 < argc) { args.max_queue = std::max(0, std::atoi(argv[++i])); args.max_queue_set = true; }
-        else if (a == "--default-max-tokens" && i + 1 < argc) args.default_max_tokens = std::max(1, std::atoi(argv[++i]));
-        else if (a == "--keepalive-sec" && i + 1 < argc) args.keepalive_sec = std::max(0, std::atoi(argv[++i]));
-        else if (a == "--coalesce-ms" && i + 1 < argc) { args.coalesce_ms = std::atoi(argv[++i]); args.coalesce_ms_set = true; }
-        else if (a == "--profile" && i + 1 < argc) args.profile = argv[++i];
+        else if (a == "--max-queue") {
+            if (!parse_int_flag("--max-queue", args.max_queue, 0, 1000000)) return false;
+            args.max_queue_set = true;
+        }
+        else if (a == "--default-max-tokens") {
+            if (!parse_int_flag("--default-max-tokens", args.default_max_tokens, 1, 1048576)) return false;
+        }
+        else if (a == "--keepalive-sec") {
+            if (!parse_int_flag("--keepalive-sec", args.keepalive_sec, 0, 86400)) return false;
+        }
+        else if (a == "--coalesce-ms") {
+            if (!parse_int_flag("--coalesce-ms", args.coalesce_ms, 0, 60000)) return false;
+            args.coalesce_ms_set = true;
+        }
+        else if (a == "--profile") {
+            const char* raw = require_val("--profile", "interactive|throughput");
+            if (!raw) return false;
+            args.profile = raw;
+        }
         else if (a == "--dspark") args.dspark = true;
         else if (a == "--no-dspark") args.dspark = false;
-        else if (a == "--flight-recorder" && i + 1 < argc) args.flight_recorder_path = argv[++i];
+        else if (a == "--flight-recorder") {
+            const char* raw = require_val("--flight-recorder", "a file path");
+            if (!raw) return false;
+            args.flight_recorder_path = raw;
+        }
         else if (a == "--circuit-breaker") args.circuit_breaker = true;
-        else if (a == "--cb-max-cycles" && i + 1 < argc) args.cb_max_cycles = std::max(0, std::atoi(argv[++i]));
-        else if (a == "--cb-min-span" && i + 1 < argc) args.cb_min_span = std::max(1, std::atoi(argv[++i]));
-        else if (a == "--cb-max-nudges" && i + 1 < argc) args.cb_max_nudges = std::max(0, std::atoi(argv[++i]));
-        else if (a == "--cb-snapshot" && i + 1 < argc) args.cb_snapshot_path = argv[++i];
-        else if (a == "--kv-trace" && i + 1 < argc) args.kv_trace_path = argv[++i];
+        else if (a == "--cb-max-cycles") {
+            if (!parse_int_flag("--cb-max-cycles", args.cb_max_cycles, 0, 1000000)) return false;
+        }
+        else if (a == "--cb-min-span") {
+            if (!parse_int_flag("--cb-min-span", args.cb_min_span, 1, 1048576)) return false;
+        }
+        else if (a == "--cb-max-nudges") {
+            if (!parse_int_flag("--cb-max-nudges", args.cb_max_nudges, 0, 1000)) return false;
+        }
+        else if (a == "--cb-snapshot") {
+            const char* raw = require_val("--cb-snapshot", "a file path");
+            if (!raw) return false;
+            args.cb_snapshot_path = raw;
+        }
+        else if (a == "--kv-trace") {
+            const char* raw = require_val("--kv-trace", "a file path");
+            if (!raw) return false;
+            args.kv_trace_path = raw;
+        }
         else if (a == "--host-kv-hbm-rows") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --host-kv-hbm-rows requires a power-of-2 integer >= 1024\n");
-                exit_code = 2;
-                return false;
-            }
-            try {
-                args.host_kv_hbm_rows = g2m::parse_host_kv_hbm_rows_cli(argv[++i]);
-            } catch (const std::invalid_argument& e) {
-                std::fprintf(stderr, "FATAL: %s\n", e.what());
-                exit_code = 2;
-                return false;
-            }
+            const char* raw = require_val("--host-kv-hbm-rows", "a power-of-2 integer >= 1024");
+            if (!raw) return false;
+            args.host_kv_hbm_rows_raw = raw;
         } else if (a == "--kv-paged") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --kv-paged requires 0 or 1\n");
-                exit_code = 2;
-                return false;
-            }
-            const std::string v = argv[++i];
-            if (v == "0") args.kv_paged = 0;
-            else if (v == "1") args.kv_paged = 1;
-            else {
-                std::fprintf(stderr, "FATAL: invalid --kv-paged '%s' (expected 0 or 1)\n", v.c_str());
-                exit_code = 2;
-                return false;
-            }
-        } else if (a == "--c1-tree-mode" && i + 1 < argc) {
-            const std::string m = argv[++i];
+            bool b = false;
+            if (!parse_bool01_flag("--kv-paged", b)) return false;
+            args.kv_paged = b ? 1 : 0;
+        } else if (a == "--c1-tree-mode") {
+            const char* raw = require_val("--c1-tree-mode", "auto|n6|n8|n12|fixed6|fixed8|fixed12");
+            if (!raw) return false;
+            const std::string m = raw;
             if (m != "auto" && m != "n6" && m != "n8" && m != "n12" &&
                 m != "fixed6" && m != "fixed8" && m != "fixed12") {
                 std::fprintf(stderr, "FATAL: invalid --c1-tree-mode '%s'\n", m.c_str());
@@ -373,12 +559,9 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
             }
             args.c1_tree_mode = m;
         } else if (a == "--fb128-mode") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "FATAL: --fb128-mode requires 'auto' or 'f2'\n");
-                exit_code = 2;
-                return false;
-            }
-            const std::string v = argv[++i];
+            const char* raw = require_val("--fb128-mode", "auto|f2");
+            if (!raw) return false;
+            const std::string v = raw;
             if (v == "auto") args.fb128_force_f2 = false;
             else if (v == "f2") args.fb128_force_f2 = true;
             else {
@@ -386,68 +569,91 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
                 exit_code = 2;
                 return false;
             }
-        } else if (a == "--prefix-shm-name" && i + 1 < argc) {
-            args.prefix_shm_name = argv[++i];
-        } else if (a == "--prefix-peer-shm" && i + 1 < argc) {
-            args.prefix_peer_shms.emplace_back(argv[++i]);
+        } else if (a == "--prefix-shm-name") {
+            const char* raw = require_val("--prefix-shm-name", "a POSIX shm name");
+            if (!raw) return false;
+            args.prefix_shm_name = raw;
+        } else if (a == "--prefix-peer-shm") {
+            const char* raw = require_val("--prefix-peer-shm", "a POSIX shm name");
+            if (!raw) return false;
+            args.prefix_peer_shms.emplace_back(raw);
         } else if (a == "--no-prefix-peer-auto") {
             args.prefix_peer_auto = false;
         } else if (a == "--hcl-fp32") {
             args.hcl_fp32 = true;
-        } else if (a == "--vision-endpoint" && i + 1 < argc) {
-            args.vision_endpoint = argv[++i];
-        } else if (a == "--vision-fallback-endpoint" && i + 1 < argc) {
-            args.vision_fallback_endpoint = argv[++i];
-        } else if (a == "--bias-vl" && i + 1 < argc) {
-            args.bias_vl_path = argv[++i];
-        } else if (a == "--vision-timeout-ms" && i + 1 < argc) {
-            args.vision_timeout_ms = std::max(500, std::atoi(argv[++i]));
-        } else if (a == "--max-decompress-mb" && i + 1 < argc) {
-            args.max_decompress_mb = std::clamp(std::atoi(argv[++i]), 1, 512);
-        } else if (a == "--chunk-active-slice-toks" && i + 1 < argc) {
-            args.chunk_active_slice_toks = std::max(0, std::atoi(argv[++i]));
-        } else if (a == "--ep8-dyn-replicas" && i + 1 < argc) {
-            args.ep8_dyn_replicas = std::atoi(argv[++i]);
-        } else if (a == "--prefix-cache-mb" && i + 1 < argc) {
-            args.prefix_cache_mb = std::max<int64_t>(0, std::atoll(argv[++i]));
-        } else if (a == "--prefix-disk-dir" && i + 1 < argc) {
-            args.prefix_disk_dir = argv[++i];
-        } else if (a == "--prefix-disk-max-mb" && i + 1 < argc) {
-            args.prefix_disk_max_mb = std::max<int64_t>(0, std::atoll(argv[++i]));
-        } else if (a == "--prefix-disk-async" && i + 1 < argc) {
-            args.prefix_disk_async = (std::atoi(argv[++i]) != 0);
-        } else if (a == "--prefix-disk-io-threads" && i + 1 < argc) {
-            args.prefix_disk_io_threads = std::clamp(std::atoi(argv[++i]), 1, 16);
-        } else if (a == "--prefix-disk-fp-salt" && i + 1 < argc) {
-            args.prefix_disk_fp_salt = argv[++i];
-        } else if (a == "--prompt-lookup" && i + 1 < argc) {
-            args.prompt_lookup = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        } else if (a == "--guided-decoding" && i + 1 < argc) {
-            args.guided_decoding = (std::atoi(argv[++i]) != 0);
-        } else if (a == "--smart-dyn-k" && i + 1 < argc) {
-            const std::string m = argv[++i];
-            g2m::DynKMode parsed{};
-            if (!g2m::parse_dyn_k_mode(m, parsed)) {
-                std::fprintf(stderr, "FATAL: invalid --smart-dyn-k '%s' (expected auto|off|fixed1|fixed2|fixed3|fixed4|fixed6)\n",
-                             m.c_str());
+        } else if (a == "--comm-backend") {
+            const char* raw = require_val("--comm-backend", "hcl|native");
+            if (!raw) return false;
+            std::string v = raw;
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "hcl" && v != "native") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native)\n", v.c_str());
                 exit_code = 2;
                 return false;
             }
-            args.smart_dyn_k_mode = m;
+            args.comm_backend = v;
+        } else if (a == "--vision-endpoint") {
+            const char* raw = require_val("--vision-endpoint", "an endpoint URL");
+            if (!raw) return false;
+            args.vision_endpoint = raw;
+        } else if (a == "--vision-fallback-endpoint") {
+            const char* raw = require_val("--vision-fallback-endpoint", "an endpoint URL");
+            if (!raw) return false;
+            args.vision_fallback_endpoint = raw;
+        } else if (a == "--bias-vl") {
+            const char* raw = require_val("--bias-vl", "a file path");
+            if (!raw) return false;
+            args.bias_vl_path = raw;
+        } else if (a == "--vision-timeout-ms") {
+            if (!parse_int_flag("--vision-timeout-ms", args.vision_timeout_ms, 500, 3600000)) return false;
+        } else if (a == "--max-decompress-mb") {
+            if (!parse_int_flag("--max-decompress-mb", args.max_decompress_mb, 1, 512)) return false;
+        } else if (a == "--chunk-active-slice-toks") {
+            if (!parse_int_flag("--chunk-active-slice-toks", args.chunk_active_slice_toks, 0, 1048576)) return false;
+        } else if (a == "--ep8-dyn-replicas") {
+            if (!parse_int_flag("--ep8-dyn-replicas", args.ep8_dyn_replicas, -1, 16)) return false;
+        } else if (a == "--prefix-cache-mb") {
+            if (!parse_i64_flag("--prefix-cache-mb", args.prefix_cache_mb, 0, 16LL * 1024LL * 1024LL)) return false;
+        } else if (a == "--prefix-disk-dir") {
+            const char* raw = require_val("--prefix-disk-dir", "a directory");
+            if (!raw) return false;
+            args.prefix_disk_dir = raw;
+        } else if (a == "--prefix-disk-max-mb") {
+            if (!parse_i64_flag("--prefix-disk-max-mb", args.prefix_disk_max_mb, 0, 64LL * 1024LL * 1024LL)) return false;
+        } else if (a == "--prefix-disk-async") {
+            if (!parse_bool01_flag("--prefix-disk-async", args.prefix_disk_async)) return false;
+        } else if (a == "--prefix-disk-io-threads") {
+            if (!parse_int_flag("--prefix-disk-io-threads", args.prefix_disk_io_threads, 1, 16)) return false;
+        } else if (a == "--prefix-disk-fp-salt") {
+            const char* raw = require_val("--prefix-disk-fp-salt", "a salt string");
+            if (!raw) return false;
+            args.prefix_disk_fp_salt = raw;
+        } else if (a == "--prompt-lookup") {
+            bool b = false;
+            if (!parse_bool01_flag("--prompt-lookup", b)) return false;
+            args.prompt_lookup = b ? 1 : 0;
+        } else if (a == "--guided-decoding") {
+            if (!parse_bool01_flag("--guided-decoding", args.guided_decoding)) return false;
         } else if (a == "--smart-dyn-k") {
-            std::fprintf(stderr, "FATAL: --smart-dyn-k requires a value (auto|off|fixed1|fixed2|fixed3|fixed4|fixed6)\n");
+            const char* raw = require_val("--smart-dyn-k", "auto|off|fixed1|fixed2|fixed3|fixed4|fixed6");
+            if (!raw) return false;
+            args.smart_dyn_k_mode = raw;
+        } else if (a == "--shutdown-timeout-sec") {
+            if (!parse_int_flag("--shutdown-timeout-sec", args.shutdown_timeout_sec, 1, 120)) return false;
+        } else if (a == "--roce-sysfs-dir") {
+            const char* raw = require_val("--roce-sysfs-dir", "a directory");
+            if (!raw) return false;
+            args.roce_sysfs_dir = raw;
+        } else {
+            std::fprintf(stderr, "FATAL: unknown option '%s' (run with --help for usage)\n", a.c_str());
             exit_code = 2;
             return false;
-        } else if (a == "--shutdown-timeout-sec" && i + 1 < argc) {
-            args.shutdown_timeout_sec = std::clamp(std::atoi(argv[++i]), 1, 120);
-        } else if (a == "--roce-sysfs-dir" && i + 1 < argc) {
-            args.roce_sysfs_dir = argv[++i];
         }
     }
 
     const int W = int(args.modules.size());
-    if (W <= 0 || W > kMaxRanks) {
-        std::fprintf(stderr, "invalid world_size %d (must be 1..%d)\n", W, kMaxRanks);
+    if (W <= 0 || W > kFrontendMaxRanks) {
+        std::fprintf(stderr, "invalid world_size %d (must be 1..%d)\n", W, kFrontendMaxRanks);
         exit_code = 1;
         return false;
     }
@@ -459,32 +665,7 @@ bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code) 
         return false;
     }
     if (!args.profile.empty()) args.profile = main_profile;
-    if (args.max_slots > 16) {
-        if (!args.dspark) {
-            std::fprintf(stderr,
-                         "FATAL: --max-slots %d (FB96/FB128) requires DSpark speculative decoding (incompatible with --no-dspark / --drafter none)\n",
-                         args.max_slots);
-            exit_code = 2;
-            return false;
-        }
-        if (!args.dfly2_dir.empty()) {
-            std::fprintf(stderr,
-                         "FATAL: --max-slots %d (FB96/FB128) requires DSpark drafter (incompatible with --drafter dfly2 / --dfly2-dir)\n",
-                         args.max_slots);
-            exit_code = 2;
-            return false;
-        }
-        const bool allow_big_slots = (W == 4) || (W == 8 && main_profile == "interactive");
-        if (!allow_big_slots) {
-            std::fprintf(stderr,
-                         "FATAL: --max-slots %d (FB96/FB128) requires 4-card TP4xEP4 or 8-card interactive DP2xTP4xEP8 topology (got %d modules, profile=%s)\n",
-                         args.max_slots, W, main_profile.c_str());
-            exit_code = 2;
-            return false;
-        }
-    }
     return true;
 }
 
-}  // namespace srv_detail
 }  // namespace g2m

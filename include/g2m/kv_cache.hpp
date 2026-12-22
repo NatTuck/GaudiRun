@@ -34,7 +34,7 @@ enum class KvHbmRegion : uint8_t {
 //     f32 [max_pos, 64] (lanes 0..31 = 1.0/0.0, lanes 32..63 = cos/sin)
 //   When use_2d=true (G2M_ROPE_2D=1, default when max_seq_len > 2048):
 //     2D angle-addition decomposition f32 [dim0, d1, 2] (~1 MiB total up to 1M+ ctx, saving 255-511 MiB!).
-struct Dsv41RopeTables {
+struct RopeTables {
     int max_pos = 0;
     uint32_t dim0 = 64;
     uint32_t dim1 = 0;
@@ -47,6 +47,7 @@ struct Dsv41RopeTables {
 
     void init(const Device& dev, const Stream& st, int max_seq_len, bool half_width = true, bool use_2d = false);
 };
+using Dsv41RopeTables = RopeTables;
 
 // Phase 4A Wave 3: Device-backed unified 544 KiB elastic page pool (ICD-1).
 // Owns its own DeviceBuffer pair (pool_arena_ for frames, pt_arena_ for 4x [129, N_phys] page tables),
@@ -145,7 +146,7 @@ private:
 //   - 4 compressed KV caches (kv_source_layers 2, 8, 14, 20): [max_slots, hbm_cmp, 512] BF16 or compact MXFP4
 //   - 4 indexer K caches (kv_source_layers 2, 8, 14, 20): static [max_slots, max_cmp, 128] OR Wave 3 IdxPagePool
 //   - 3 ratio-2 compressor rolling states (layers 2, 8, 14): kv_state [max_slots, 2, 512] F32 + sc_state [max_slots, 2, 512] F32
-struct Dsv41KvCache {
+struct CompressedKvCache {
     static constexpr int kNumLayers = 40;
     static constexpr int kNumMtpLayers = 3;
     static constexpr int kWinSize = 128;   // logical sliding-window attention span
@@ -282,13 +283,13 @@ struct Dsv41KvCache {
     }
     uint64_t idx_addr(int s, int slot = 0) const {
         if (paged_idx) {
-            throw std::logic_error("Dsv41KvCache::idx_addr called while paged_idx==true (unmigrated consumer)");
+            throw std::logic_error("CompressedKvCache::idx_addr called while paged_idx==true (unmigrated consumer)");
         }
         return idx_k_addr[s] + uint64_t(slot) * idx_slot_bytes(s);
     }
     uint64_t idx_sc_addr(int s, int slot = 0) const {
         if (paged_idx) {
-            throw std::logic_error("Dsv41KvCache::idx_sc_addr called while paged_idx==true (unmigrated consumer)");
+            throw std::logic_error("CompressedKvCache::idx_sc_addr called while paged_idx==true (unmigrated consumer)");
         }
         return compact_idx ? (idx_k_sc_addr[s] + uint64_t(slot) * idx_sc_slot_bytes(s)) : 0ull;
     }
@@ -343,10 +344,10 @@ struct Dsv41KvCache {
     void reset_slot(const Device& dev, const Stream& st, int slot, DirectRuntime* rt = nullptr);
     void set_zero_kernel(uint64_t isa);
 
-    Dsv41KvCache();
-    ~Dsv41KvCache();
-    Dsv41KvCache(const Dsv41KvCache&) = delete;
-    Dsv41KvCache& operator=(const Dsv41KvCache&) = delete;
+    CompressedKvCache();
+    ~CompressedKvCache();
+    CompressedKvCache(const CompressedKvCache&) = delete;
+    CompressedKvCache& operator=(const CompressedKvCache&) = delete;
 
     uint64_t zero_u8_kern_ = 0;
     std::unique_ptr<DirectPlan> reset_arena_plan_;
@@ -361,5 +362,6 @@ struct Dsv41KvCache {
                                                       stream_idx_mirror_en, paged_idx_en, pool_frames);
     }
 };
+using Dsv41KvCache = CompressedKvCache;
 
 }  // namespace g2m

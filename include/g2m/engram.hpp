@@ -174,6 +174,7 @@ private:
         bool is_direct = false;
         void* map = nullptr;
         size_t size = 0;
+        size_t promote_bytes = 0;        // exact table extent length matching parent HostTableExtent (unified Scenario B planning)
         uint64_t w_off = 0;              // file byte offset of embed.weight (raw) OR shard_offset (G2EP)
         uint64_t s_off = 0;              // file byte offset of embed.scale (raw)
         const uint8_t* w_ptr = nullptr;  // [num_embeddings, 256] E4M3FN
@@ -256,6 +257,7 @@ private:
     mutable std::condition_variable pool_done_cv_;
     std::vector<std::thread> pool_workers_;
     mutable std::function<void(int, int)> pool_fn_;
+    mutable std::exception_ptr pool_ex_;
     mutable int pool_gen_ = 0;
     mutable int pool_active_ = 0;
     bool pool_stop_ = false;
@@ -273,6 +275,8 @@ private:
     mutable uint64_t async_gen_ = 0;
     mutable uint64_t async_l1_done_gen_ = 0;
     mutable uint64_t async_l14_done_gen_ = 0;
+    mutable std::exception_ptr async_l1_ex_;
+    mutable std::exception_ptr async_l14_ex_;
     bool async_stop_ = false;
 
     void open_shard(int idx, const std::string& path, int layer_id);

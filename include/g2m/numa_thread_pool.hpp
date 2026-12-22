@@ -1,5 +1,5 @@
 // Phase 4A W1.3: Persistent NUMA-pinned thread pool inheriting the process CPU affinity mask
-// (e.g. group A -> Node 0 / CPUs 0-63; group B -> Node 1 / CPUs 64-127).
+// (e.g. g2m_4a -> Node 0 / CPUs 0-63; g2m_4b -> Node 1 / CPUs 64-127).
 // Hot-path dispatch uses a Dekker seq_cst handshake (0 mutex / 0 syscalls during bursts) and
 // sleeps on a condition variable when idle (0% idle CPU), with RAII exception safety.
 #pragma once

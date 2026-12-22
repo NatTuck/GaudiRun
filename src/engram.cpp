@@ -310,13 +310,13 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
     // 4. Configure Scenario A (32 MiB/shard BF16 fast path) vs Scenario B (TinyLFU + io_uring + P0-3 promotion)
     if (cfg_.cache_gb > 0.0) {
         const uint64_t total_bytes = uint64_t(cfg_.cache_gb * double(1ull << 30));
-        const EngramTierPlan plan = plan_engram_tiers(total_bytes, shards_[0].size, shards_[1].size,
+        const EngramTierPlan plan = plan_engram_tiers(total_bytes, shards_[0].promote_bytes, shards_[1].promote_bytes,
                                                       cfg_.whole_table_promote);
         cache_shared_ = false;
         for (int i = 0; i < 2; ++i) {
             if (plan.promote[i]) {
                 shard_resident_[i] = true;
-                promoted_bytes_ += shards_[i].size;
+                promoted_bytes_ += shards_[i].promote_bytes;
                 active_caches_[i] = nullptr;
                 if (shards_[i].is_packed && shards_[i].map == nullptr) {
                     void* m = ::mmap(nullptr, shards_[i].size, PROT_READ, MAP_SHARED,
@@ -421,10 +421,16 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
                             admit_queue_.pop_front();
                             admit_in_flight_ = true;
                         }
-                        if (job.layer_idx >= 0 && job.layer_idx < 2 && active_caches_[job.layer_idx]) {
-                            active_caches_[job.layer_idx]->admit_batch(
-                                job.claims.data(), job.claims.size(), job.compact_rows.data(), /*packed_fetched=*/true);
-                            async_admit_batches_.fetch_add(1, std::memory_order_relaxed);
+                        try {
+                            if (job.layer_idx >= 0 && job.layer_idx < 2 && active_caches_[job.layer_idx]) {
+                                active_caches_[job.layer_idx]->admit_batch(
+                                    job.claims.data(), job.claims.size(), job.compact_rows.data(), /*packed_fetched=*/true);
+                                async_admit_batches_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "[engram] async admit exception (non-fatal): %s\n", e.what());
+                        } catch (...) {
+                            std::fprintf(stderr, "[engram] async admit unknown exception (non-fatal)\n");
                         }
                         {
                             std::lock_guard<std::mutex> lk(admit_mu_);
@@ -468,9 +474,15 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
                     my_gen = pool_gen_;
                     fn = pool_fn_;
                 }
-                if (fn) fn(w, kPoolWorkers);
+                std::exception_ptr worker_ex;
+                try {
+                    if (fn) fn(w, kPoolWorkers);
+                } catch (...) {
+                    worker_ex = std::current_exception();
+                }
                 {
                     std::lock_guard<std::mutex> lk(pool_mu_);
+                    if (worker_ex && !pool_ex_) pool_ex_ = worker_ex;
                     if (--pool_active_ == 0) pool_done_cv_.notify_one();
                 }
             }
@@ -495,17 +507,29 @@ EngramTable::EngramTable(const std::string& meta_bin_path, const std::string& ck
                 dl14 = async_dst_l14_;
                 sl = async_seqlen_;
             }
-            prefetch_bf16(0, hl1, sl);
-            gather_bf16(0, hl1, sl, dl1);
+            std::exception_ptr l1_ex;
+            try {
+                prefetch_bf16(0, hl1, sl);
+                gather_bf16(0, hl1, sl, dl1);
+            } catch (...) {
+                l1_ex = std::current_exception();
+            }
             {
                 std::lock_guard<std::mutex> lk(async_mu_);
+                async_l1_ex_ = l1_ex;
                 async_l1_done_gen_ = my_gen;
             }
             async_done_cv_.notify_all();
-            prefetch_bf16(1, hl14, sl);
-            gather_bf16(1, hl14, sl, dl14);
+            std::exception_ptr l14_ex;
+            try {
+                prefetch_bf16(1, hl14, sl);
+                gather_bf16(1, hl14, sl, dl14);
+            } catch (...) {
+                l14_ex = std::current_exception();
+            }
             {
                 std::lock_guard<std::mutex> lk(async_mu_);
+                async_l14_ex_ = l14_ex;
                 async_l14_done_gen_ = my_gen;
             }
             async_done_cv_.notify_all();
@@ -538,8 +562,13 @@ void EngramTable::open_shard(int idx, const std::string& path, int layer_id) {
 
     const std::string wkey = "layers." + std::to_string(layer_id) + ".engram.embed.weight";
     const std::string skey = "layers." + std::to_string(layer_id) + ".engram.embed.scale";
-    sh.w_off = data_base + j.at(wkey).at("data_offsets").at(0).get<uint64_t>();
-    sh.s_off = data_base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
+    const uint64_t w0 = data_base + j.at(wkey).at("data_offsets").at(0).get<uint64_t>();
+    const uint64_t w1 = data_base + j.at(wkey).at("data_offsets").at(1).get<uint64_t>();
+    const uint64_t s0 = data_base + j.at(skey).at("data_offsets").at(0).get<uint64_t>();
+    const uint64_t s1 = data_base + j.at(skey).at("data_offsets").at(1).get<uint64_t>();
+    sh.w_off = w0;
+    sh.s_off = s0;
+    sh.promote_bytes = size_t(std::max(w1, s1) - std::min(w0, s0));
     sh.w_ptr = base + sh.w_off;
     sh.s_ptr = base + sh.s_off;
     sh.is_packed = false;
@@ -585,6 +614,7 @@ void EngramTable::open_packed(const std::string& pack_path) {
         sh.is_direct = false;
         sh.map = nullptr;
         sh.size = size_t(hdr.shard_bytes[i]);
+        sh.promote_bytes = size_t(hdr.shard_bytes[i]);
         sh.w_off = hdr.shard_offset[i];
         sh.s_off = hdr.shard_offset[i];
         sh.is_packed = true;
@@ -637,14 +667,19 @@ void EngramTable::run_parallel(int n_tasks, const std::function<void(int, int)>&
     {
         std::lock_guard<std::mutex> lk(pool_mu_);
         pool_fn_ = fn;
+        pool_ex_ = nullptr;
         pool_active_ = int(pool_workers_.size());
         ++pool_gen_;
     }
     pool_cv_.notify_all();
+    std::exception_ptr ex;
     {
         std::unique_lock<std::mutex> lk(pool_mu_);
         pool_done_cv_.wait(lk, [&]() { return pool_active_ == 0; });
+        ex = pool_ex_;
+        pool_ex_ = nullptr;
     }
+    if (ex) std::rethrow_exception(ex);
 }
 
 void EngramTable::record_gather_us(double us) const noexcept {
@@ -1081,21 +1116,35 @@ void EngramTable::start_async_pair(const int64_t* h_l1, uint16_t* dst_l1,
     async_h_l14_ = h_l14;
     async_dst_l14_ = dst_l14;
     async_seqlen_ = seqlen;
+    async_l1_ex_ = nullptr;
+    async_l14_ex_ = nullptr;
     ++async_gen_;
     lk.unlock();
     async_cv_.notify_one();
 }
 
 void EngramTable::wait_async_l1() const {
-    std::unique_lock<std::mutex> lk(async_mu_);
-    const uint64_t tgt = async_gen_;
-    async_done_cv_.wait(lk, [&]() { return async_l1_done_gen_ >= tgt; });
+    std::exception_ptr ex;
+    {
+        std::unique_lock<std::mutex> lk(async_mu_);
+        const uint64_t tgt = async_gen_;
+        async_done_cv_.wait(lk, [&]() { return async_l1_done_gen_ >= tgt; });
+        ex = async_l1_ex_;
+        async_l1_ex_ = nullptr;
+    }
+    if (ex) std::rethrow_exception(ex);
 }
 
 void EngramTable::wait_async_l14() const {
-    std::unique_lock<std::mutex> lk(async_mu_);
-    const uint64_t tgt = async_gen_;
-    async_done_cv_.wait(lk, [&]() { return async_l14_done_gen_ >= tgt; });
+    std::exception_ptr ex;
+    {
+        std::unique_lock<std::mutex> lk(async_mu_);
+        const uint64_t tgt = async_gen_;
+        async_done_cv_.wait(lk, [&]() { return async_l14_done_gen_ >= tgt; });
+        ex = async_l14_ex_;
+        async_l14_ex_ = nullptr;
+    }
+    if (ex) std::rethrow_exception(ex);
 }
 
 }  // namespace g2m

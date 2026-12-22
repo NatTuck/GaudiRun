@@ -915,16 +915,27 @@ uint32_t DirectRuntime::chain_sob() const { return impl_->chain_sob; }
 const void* DirectRuntime::pdma_rx_data() const { return impl_->pdma_dyn_host; }
 bool DirectRuntime::chain_enabled() const { return impl_->chain_enabled; }
 uint64_t DirectRuntime::code_pool_used_bytes() const {
-    return impl_->pool_use ? impl_->pool_use->code.load(std::memory_order_relaxed) : 0ull;
+    return impl_->code_pool_alloc ? impl_->code_pool_alloc->used_bytes() : 0ull;
+}
+std::shared_ptr<DirectCodePoolAllocator> DirectRuntime::code_pool_allocator() const {
+    return impl_->code_pool_alloc;
+}
+CodePoolStats DirectRuntime::code_pool_stats() const {
+    return impl_->code_pool_alloc ? impl_->code_pool_alloc->stats() : CodePoolStats{};
+}
+uint64_t DirectRuntime::code_pool_evictions() const {
+    return impl_->code_pool_alloc ? impl_->code_pool_alloc->eviction_count() : 0ull;
+}
+void DirectRuntime::set_code_pool_watermarks(CodePoolWatermarks wm) {
+    if (impl_->code_pool_alloc) impl_->code_pool_alloc->set_watermarks(wm);
 }
 bool DirectRuntime::hcl_bridge_enabled() const { return impl_->hcl_bridge_enabled; }
 uint32_t DirectRuntime::hcl_out_long_so() const { return impl_->hcl_out_long_so; }
 uint64_t DirectRuntime::hcl_out_seq() const { return impl_->hcl_out_seq; }
 
-uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path) {
-    auto& s = *impl_;
-    if (auto it = s.isa_cache.find(obj_path); it != s.isa_cache.end()) return it->second;
-    const auto isa = extract_elf_text(obj_path);
+static uint64_t upload_tpc_text_locked(DirectRuntime::Impl& s, const std::string& cache_key,
+                                       std::span<const uint8_t> isa, const std::string& debug_name) {
+    if (auto it = s.isa_cache.find(cache_key); it != s.isa_cache.end()) return it->second;
     const uint64_t cap = (uint64_t(isa.size()) + 65535) / 65536 * 65536;
     if (isa.empty() || isa.size() > 4 * 65536)
         throw std::runtime_error("direct_mme: TPC ISA size out of range: " + std::to_string(isa.size()));
@@ -945,9 +956,30 @@ uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path) {
     check(synStreamSynchronize(upload), "direct_mme sync TPC ISA");
     synStreamDestroy(upload);
     synHostFree(s.dev_id, host, 0);
-    s.isa_cache[obj_path] = bi.device_address;
-    s.isa_names[bi.device_address] = std::filesystem::path(obj_path).stem().string();
+    s.isa_cache[cache_key] = bi.device_address;
+    s.isa_names[bi.device_address] = debug_name.empty() ? cache_key : debug_name;
     return bi.device_address;
+}
+
+uint64_t DirectRuntime::load_tpc_elf(const std::string& obj_path) {
+    auto& s = *impl_;
+    std::lock_guard<std::mutex> lk(s.isa_mu);
+    if (auto it = s.isa_cache.find(obj_path); it != s.isa_cache.end()) return it->second;
+    const auto isa = extract_elf_text(obj_path);
+    const std::span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(isa.data()), isa.size());
+    return upload_tpc_text_locked(s, obj_path, bytes, std::filesystem::path(obj_path).stem().string());
+}
+
+uint64_t DirectRuntime::load_tpc_binary(const std::string& cache_key, std::span<const uint8_t> text_bytes,
+                                        const std::string& debug_name) {
+    if (cache_key.empty())
+        throw std::invalid_argument("direct_mme: load_tpc_binary empty cache_key");
+    if (text_bytes.empty() || (text_bytes.size() % 16u) != 0u || text_bytes.size() > 4u * 65536u)
+        throw std::invalid_argument("direct_mme: load_tpc_binary invalid text size: " +
+                                    std::to_string(text_bytes.size()));
+    auto& s = *impl_;
+    std::lock_guard<std::mutex> lk(s.isa_mu);
+    return upload_tpc_text_locked(s, cache_key, text_bytes, debug_name);
 }
 
 void DirectRuntime::copy_sync(uint64_t src, uint64_t dst, uint64_t bytes) const {
@@ -1086,6 +1118,107 @@ void DirectRuntime::pdma_h2d_devva_scatter_sync(std::span<const PdmaDevVaXfer> x
     flush_ps();
 }
 
+// P2-B: Single-roundtrip combined PDMA TX. Copies host_xfers + any dirty ECB shadows from
+// dirty_plans into pdma_host (8B-aligned), appends zero-copy devva_xfers (split <=4 MiB),
+// submits ONE batch and waits once. pdma_dyn_buf (dyn MME code) and pdma_buf are distinct
+// buffers, so appending DirectDynMmeSet::get_upload_xfer() entries never aliases staging.
+void DirectRuntime::pdma_h2d_scatter_with_devva_sync(std::span<const PdmaH2D> host_xfers,
+                                                     std::span<const PdmaDevVaXfer> devva_xfers,
+                                                     std::span<DirectPlan* const> dirty_plans) {
+    auto& s = *impl_;
+    for (const auto& x : devva_xfers) {
+        if (x.bytes && (x.src_va == 0ull || x.dst_va == 0ull)) {
+            throw std::invalid_argument("direct_mme: pdma_h2d_scatter_with_devva_sync null VA with non-zero bytes");
+        }
+    }
+    // Legacy (non-PDMA) patch mode: upload dirty ECB shadows through the async Synapse path
+    // first, then exclude them from the combined PDMA staging below.
+    std::span<DirectPlan* const> patch_plans = dirty_plans;
+    if (!s.opt.pdma_patches && !patch_plans.empty()) {
+        flush_patches(patch_plans);
+        patch_plans = std::span<DirectPlan* const>{};
+    }
+    size_t total = 0;
+    for (const auto& x : host_xfers) {
+        if (!x.bytes) continue;
+        total += (size_t(x.bytes) + 7) & ~size_t(7);
+    }
+    if (s.opt.pdma_patches) {
+        for (DirectPlan* pl : dirty_plans) {
+            if (!pl) continue;
+            const auto& p = pl->impl();
+            if (!p.any_dirty) continue;
+            for (const PreparedEcb* ecb : p.dirty_ecbs) total += ecb->shadow.size();
+        }
+    }
+    if (total > 0) s.ensure_pdma_buf(total);
+    std::vector<sched_arc_pdma_commands_params_t> ps;
+    ps.reserve(host_xfers.size() + devva_xfers.size() + 8u);
+    size_t off = 0;
+    for (const auto& x : host_xfers) {
+        if (!x.bytes) continue;
+        std::memcpy(static_cast<char*>(s.pdma_host) + off, x.src, x.bytes);
+        ps.push_back({x.bytes, s.pdma_dev + off, x.dst});
+        off += (size_t(x.bytes) + 7) & ~size_t(7);
+    }
+    if (s.opt.pdma_patches) {
+        for (DirectPlan* pl : dirty_plans) {
+            if (!pl) continue;
+            auto& p = pl->impl();
+            if (!p.any_dirty) continue;
+            std::sort(p.dirty_ecbs.begin(), p.dirty_ecbs.end(),
+                      [](const PreparedEcb* a, const PreparedEcb* b) { return a->code_dev_addr < b->code_dev_addr; });
+            size_t di = 0;
+            while (di < p.dirty_ecbs.size()) {
+                const uint64_t dst0 = p.dirty_ecbs[di]->code_dev_addr;
+                const size_t src_off0 = off;
+                uint64_t run_bytes = 0;
+                while (di < p.dirty_ecbs.size() && p.dirty_ecbs[di]->code_dev_addr == dst0 + run_bytes) {
+                    PreparedEcb* ecb = p.dirty_ecbs[di++];
+                    std::memcpy(static_cast<char*>(s.pdma_host) + off, ecb->shadow.data(), ecb->shadow.size());
+                    off += ecb->shadow.size();
+                    run_bytes += ecb->shadow.size();
+                    ecb->dirty = false;
+                }
+                ps.push_back({uint32_t(run_bytes), s.pdma_dev + src_off0, dst0});
+            }
+            p.dirty_ecbs.clear();
+            p.any_dirty = false;
+        }
+    }
+    constexpr uint32_t kMaxSingleB = 4u << 20;  // 4 MiB max per PDMA descriptor
+    for (const auto& x : devva_xfers) {
+        if (!x.bytes) continue;
+        uint32_t rem = x.bytes;
+        uint64_t src = x.src_va;
+        uint64_t dst = x.dst_va;
+        while (rem > 0) {
+            const uint32_t take = std::min(rem, kMaxSingleB);
+            ps.push_back({take, src, dst});
+            src += take;
+            dst += take;
+            rem -= take;
+        }
+    }
+    if (ps.empty()) return;
+    // ONE begin/submit/wait in the common case (<= 512 xfers); chunk only when huge so the
+    // 64 KiB SCAL command ring budget is never exceeded.
+    constexpr size_t kMaxBatchXfers = 512u;
+    for (size_t pos = 0; pos < ps.size(); pos += kMaxBatchXfers) {
+        const size_t n = std::min(kMaxBatchXfers, ps.size() - pos);
+        s.ensure_ring_room(uint32_t(((n + 1u) / 2u) * 64u + 128u), "pdma_h2d_scatter_with_devva_sync_ring");
+        s.begin();
+        uint32_t sigs = 0;
+        for (size_t k = 0; k < n; k += 2) {
+            const uint32_t cnt = uint32_t(std::min<size_t>(2, n - k));
+            s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[pos + k], cnt, s.host_sob);
+            ++sigs;
+        }
+        s.submit();
+        s.wait_fence_own(sigs, Impl::kDefaultWaitTimeoutUs, "pdma_h2d_scatter_with_devva_sync");
+    }
+}
+
 void DirectRuntime::pdma_d2h_devva_scatter_sync(std::span<const PdmaDevVaXfer> xfers) {
     if (xfers.empty()) return;
     for (const auto& x : xfers) {
@@ -1181,6 +1314,63 @@ uint32_t DirectRuntime::submit_pdma_d2h_devva_scatter(std::span<const PdmaDevVaX
     for (size_t i = 0; i < ps.size(); i += 2) {
         const uint32_t cnt = uint32_t(std::min<size_t>(2, ps.size() - i));
         s.emit_pdma_batch(SCAL_PDMA_RX_GROUP, PDMA_DIR_DEV2HOST, &ps[i], cnt, s.host_sob);
+        ++sigs;
+    }
+    s.submit();
+    return sigs;
+}
+
+uint32_t DirectRuntime::submit_pdma_h2d_devva_scatter(std::span<const PdmaDevVaXfer> xfers) {
+    if (xfers.empty()) return 0u;
+    for (const auto& x : xfers) {
+        if (x.bytes && (x.src_va == 0ull || x.dst_va == 0ull)) {
+            throw std::invalid_argument("direct_mme: submit_pdma_h2d_devva_scatter null VA with non-zero bytes");
+        }
+    }
+    auto& s = *impl_;
+    constexpr uint32_t kMaxSingleB = 4u << 20;
+    constexpr size_t kMaxBatchXfers = 512u;
+    std::vector<sched_arc_pdma_commands_params_t> ps;
+    ps.reserve(xfers.size());
+    for (const auto& x : xfers) {
+        if (!x.bytes) continue;
+        uint32_t rem = x.bytes;
+        uint64_t src = x.src_va;
+        uint64_t dst = x.dst_va;
+        while (rem > 0) {
+            const uint32_t take = std::min(rem, kMaxSingleB);
+            ps.push_back({take, src, dst});
+            src += take;
+            dst += take;
+            rem -= take;
+        }
+    }
+    if (ps.empty()) return 0u;
+    if (ps.size() > kMaxBatchXfers) {
+        const size_t sync_n = ps.size() - kMaxBatchXfers;
+        size_t pos = 0;
+        while (pos < sync_n) {
+            const size_t n = std::min(kMaxBatchXfers, sync_n - pos);
+            s.ensure_ring_room(uint32_t(((n + 1u) / 2u) * 64u + 128u), "submit_pdma_h2d_devva_scatter_drain_ring");
+            s.begin();
+            uint32_t sigs = 0;
+            for (size_t i = 0; i < n; i += 2) {
+                const uint32_t cnt = uint32_t(std::min<size_t>(2, n - i));
+                s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[pos + i], cnt, s.host_sob);
+                ++sigs;
+            }
+            s.submit();
+            s.wait_fence_own(sigs, Impl::kDefaultWaitTimeoutUs, "submit_pdma_h2d_devva_scatter_drain");
+            pos += n;
+        }
+        ps.erase(ps.begin(), ps.begin() + ptrdiff_t(sync_n));
+    }
+    s.ensure_ring_room(uint32_t(((ps.size() + 1u) / 2u) * 64u + 128u), "submit_pdma_h2d_devva_scatter_ring");
+    s.begin();
+    uint32_t sigs = 0;
+    for (size_t i = 0; i < ps.size(); i += 2) {
+        const uint32_t cnt = uint32_t(std::min<size_t>(2, ps.size() - i));
+        s.emit_pdma_batch(SCAL_PDMA_TX_DATA_GROUP, PDMA_DIR_HOST2DEV, &ps[i], cnt, s.host_sob);
         ++sigs;
     }
     s.submit();
@@ -1352,5 +1542,37 @@ std::vector<DirectTickEvent> DirectRuntime::collect_device_ticks() {
     return out;
 }
 
+std::string resolve_tpc_obj_dir(const std::string& explicit_dir, const char* probe_obj_name) {
+    namespace fs = std::filesystem;
+    if (!explicit_dir.empty()) return explicit_dir;
+    std::vector<fs::path> cands;
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        const fs::path exe_dir = exe.parent_path();
+        cands.push_back(exe_dir.parent_path() / "tpc");
+        cands.push_back(exe_dir / "tpc");
+    }
+    cands.emplace_back("tpc");
+    cands.emplace_back("build/tpc");
+    cands.emplace_back("../tpc");
+#ifdef G2M_TPC_OBJ_DIR
+    cands.emplace_back(G2M_TPC_OBJ_DIR);
+#endif
+    const bool has_probe = (probe_obj_name != nullptr && probe_obj_name[0] != '\0');
+    for (const auto& dir : cands) {
+        std::error_code cec;
+        if (has_probe) {
+            if (fs::exists(dir / probe_obj_name, cec)) return dir.string();
+        } else {
+            if (fs::is_directory(dir, cec)) return dir.string();
+        }
+    }
+#ifdef G2M_TPC_OBJ_DIR
+    return std::string(G2M_TPC_OBJ_DIR);
+#else
+    return "build/tpc";
+#endif
+}
 
 }  // namespace g2m

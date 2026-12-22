@@ -110,6 +110,21 @@ int IdxPageAllocator::unmapped_reserved_pages(int exclude_slot) const noexcept {
     return unmapped;
 }
 
+int IdxPageAllocator::freed_admission_pages_on_release(int slot) const noexcept {
+    if (!initialized() || slot < 0 || slot >= n_phys_slots_) return 0;
+    const int unmapped_res = std::max(0, reserved_per_slot_[size_t(slot)] - mapped_per_slot_[size_t(slot)]);
+    int exclusive_frames = 0;
+    for (int s = 0; s < KvGeometry::kNumSrcs; ++s) {
+        for (int pg = 0; pg < KvGeometry::kMaxPages; ++pg) {
+            const int32_t phys = pt_val(s, slot, pg);
+            if (phys >= 0 && phys < num_frames_ && page_refcnt_[size_t(phys)] == 1u) {
+                ++exclusive_frames;
+            }
+        }
+    }
+    return unmapped_res + exclusive_frames;
+}
+
 bool IdxPageAllocator::can_reserve(int pages) const noexcept {
     if (pages <= 0) return true;
     return pages <= admission_free_pages();
@@ -759,6 +774,355 @@ PagePoolStats IdxPageAllocator::stats() const noexcept {
     st.cow_shares = cow_shares_;
     st.cow_splits = cow_splits_;
     return st;
+}
+
+// ============================================================================
+// PagedKvBlockPool (ICD-V2-3)
+// ============================================================================
+
+void PagedKvBlockPool::init(const PagedKvPoolConfig& cfg, uint32_t num_slots, uint32_t total_blocks,
+                            uint64_t pool_base_addr) {
+    if (cfg.page_tokens == 0u || cfg.frame_bytes == 0ull || num_slots == 0u || total_blocks == 0u) {
+        throw std::invalid_argument("PagedKvBlockPool::init: invalid geometry/capacity");
+    }
+    cfg_ = cfg;
+    num_slots_ = num_slots;
+    total_blocks_ = total_blocks;
+    pool_base_addr_ = pool_base_addr;
+    slots_.assign(num_slots_, SlotExtent{});
+    used_blocks_ = 0u;
+    free_blocks_ = total_blocks_;
+    reserved_blocks_ = 0u;
+    rebuild_free_list();
+}
+
+void PagedKvBlockPool::reset() {
+    for (auto& sl : slots_) sl = SlotExtent{};
+    used_blocks_ = 0u;
+    free_blocks_ = total_blocks_;
+    reserved_blocks_ = 0u;
+    rebuild_free_list();
+}
+
+uint32_t PagedKvBlockPool::blocks_for_tokens(uint32_t tokens) const noexcept {
+    if (tokens == 0u || cfg_.page_tokens == 0u) return 0u;
+    const uint64_t b = (uint64_t(tokens) + uint64_t(cfg_.page_tokens) - 1ull) / uint64_t(cfg_.page_tokens);
+    return (b > 0xFFFFFFFFull) ? 0xFFFFFFFFu : uint32_t(b);
+}
+
+PagedKvBlockPool::SlotExtent PagedKvBlockPool::slot_extent(uint32_t slot) const noexcept {
+    if (slot >= num_slots_) return SlotExtent{};
+    return slots_[slot];
+}
+
+uint32_t PagedKvBlockPool::slot_capacity_tokens(uint32_t slot) const noexcept {
+    if (slot >= num_slots_) return 0u;
+    const uint64_t toks = uint64_t(slots_[slot].num_blocks) * uint64_t(cfg_.page_tokens);
+    return (toks > 0xFFFFFFFFull) ? 0xFFFFFFFFu : uint32_t(toks);
+}
+
+uint64_t PagedKvBlockPool::slot_base_addr(uint32_t slot) const noexcept {
+    if (slot >= num_slots_ || slots_[slot].num_blocks == 0u) return 0ull;
+    return pool_base_addr_ + uint64_t(slots_[slot].start_block) * cfg_.frame_bytes;
+}
+
+uint32_t PagedKvBlockPool::admission_free_blocks() const noexcept {
+    uint64_t unmapped_res = 0ull;
+    for (const auto& sl : slots_) {
+        if (sl.reserved_blocks > sl.num_blocks) {
+            unmapped_res += uint64_t(sl.reserved_blocks - sl.num_blocks);
+        }
+    }
+    return (uint64_t(free_blocks_) > unmapped_res) ? uint32_t(uint64_t(free_blocks_) - unmapped_res) : 0u;
+}
+
+void PagedKvBlockPool::rebuild_free_list() noexcept {
+    free_list_.clear();
+    if (total_blocks_ == 0u) {
+        used_blocks_ = 0u;
+        free_blocks_ = 0u;
+        return;
+    }
+    struct Span {
+        uint32_t start;
+        uint32_t len;
+    };
+    std::vector<Span> active;
+    active.reserve(num_slots_);
+    uint32_t used = 0u;
+    for (const auto& sl : slots_) {
+        if (sl.num_blocks > 0u) {
+            active.push_back(Span{sl.start_block, sl.num_blocks});
+            used += sl.num_blocks;
+        }
+    }
+    std::sort(active.begin(), active.end(), [](const Span& a, const Span& b) {
+        return a.start < b.start;
+    });
+    uint32_t cursor = 0u;
+    for (const auto& sp : active) {
+        if (sp.start > cursor) {
+            free_list_.push_back(FreeExtent{cursor, sp.start - cursor});
+        }
+        cursor = sp.start + sp.len;
+    }
+    if (cursor < total_blocks_) {
+        free_list_.push_back(FreeExtent{cursor, total_blocks_ - cursor});
+    }
+    used_blocks_ = used;
+    free_blocks_ = (total_blocks_ >= used) ? (total_blocks_ - used) : 0u;
+}
+
+bool PagedKvBlockPool::plan_ensure_slot(uint32_t slot, uint32_t min_tokens,
+                                        uint32_t granularity_blocks, GrowPlan& out_plan) const {
+    out_plan = GrowPlan{};
+    if (!initialized() || slot >= num_slots_) return false;
+    const SlotExtent& cur = slots_[slot];
+    const uint32_t raw_blocks = blocks_for_tokens(min_tokens);
+    if (cfg_.max_pages_per_slot > 0u && raw_blocks > cfg_.max_pages_per_slot) return false;
+    const uint32_t gran = std::max(1u, granularity_blocks);
+    uint64_t need64 = (raw_blocks == 0u) ? 0ull : (((uint64_t(raw_blocks) + gran - 1ull) / gran) * gran);
+    if (cfg_.max_pages_per_slot > 0u && need64 > uint64_t(cfg_.max_pages_per_slot)) {
+        need64 = uint64_t(cfg_.max_pages_per_slot);
+    }
+    const uint32_t need_blocks = uint32_t(need64);
+    if (cur.num_blocks >= need_blocks) {
+        out_plan.ok = true;
+        out_plan.moved = false;
+        out_plan.in_place = false;
+        out_plan.old_start = cur.start_block;
+        out_plan.old_blocks = cur.num_blocks;
+        out_plan.new_start = cur.start_block;
+        out_plan.new_blocks = cur.num_blocks;
+        return true;
+    }
+    // Fail-closed OOM check.
+    if (uint64_t(free_blocks_) + uint64_t(cur.num_blocks) < uint64_t(need_blocks)) {
+        return false;
+    }
+
+    // Path 1: Disjoint best-fit free extent >= need_blocks.
+    bool found_fit = false;
+    FreeExtent best{0u, 0xFFFFFFFFu};
+    for (const auto& fe : free_list_) {
+        if (fe.len >= need_blocks && fe.len < best.len) {
+            best = fe;
+            found_fit = true;
+        }
+    }
+    if (found_fit) {
+        out_plan.ok = true;
+        out_plan.moved = true;
+        out_plan.in_place = false;
+        out_plan.old_start = cur.start_block;
+        out_plan.old_blocks = cur.num_blocks;
+        out_plan.new_start = best.start;
+        out_plan.new_blocks = need_blocks;
+        return true;
+    }
+
+    // Path 2: In-place right expansion if contiguous free extent follows immediately.
+    if (cur.num_blocks > 0u) {
+        const uint32_t cur_end = cur.start_block + cur.num_blocks;
+        for (const auto& fe : free_list_) {
+            if (fe.start == cur_end && uint64_t(cur.num_blocks) + uint64_t(fe.len) >= uint64_t(need_blocks)) {
+                out_plan.ok = true;
+                out_plan.moved = true;
+                out_plan.in_place = true;
+                out_plan.old_start = cur.start_block;
+                out_plan.old_blocks = cur.num_blocks;
+                out_plan.new_start = cur.start_block;
+                out_plan.new_blocks = need_blocks;
+                return true;
+            }
+        }
+    }
+
+    // Path 3A: Left-pack ALL active slots strictly left to 0 (overlap-free ascending order).
+    // If tail room >= need_blocks, place `slot` disjointly at tail.
+    struct ActiveSlot {
+        uint32_t id;
+        uint32_t start;
+        uint32_t len;
+    };
+    std::vector<ActiveSlot> all_active;
+    all_active.reserve(num_slots_);
+    for (uint32_t i = 0u; i < num_slots_; ++i) {
+        if (slots_[i].num_blocks > 0u) {
+            all_active.push_back(ActiveSlot{i, slots_[i].start_block, slots_[i].num_blocks});
+        }
+    }
+    std::sort(all_active.begin(), all_active.end(), [](const ActiveSlot& a, const ActiveSlot& b) {
+        return a.start < b.start;
+    });
+    uint32_t pack_cur = 0u;
+    uint32_t slot_after_compact = cur.start_block;
+    std::vector<BlockMove> moves_left;
+    moves_left.reserve(all_active.size());
+    for (const auto& as : all_active) {
+        if (pack_cur < as.start) {
+            moves_left.push_back(BlockMove{as.id, as.start, pack_cur, as.len});
+        }
+        if (as.id == slot) slot_after_compact = pack_cur;
+        pack_cur += as.len;
+    }
+    if (cur.num_blocks == 0u || uint64_t(total_blocks_ - pack_cur) >= uint64_t(need_blocks)) {
+        out_plan.ok = true;
+        out_plan.moved = true;
+        out_plan.in_place = false;
+        out_plan.old_start = (cur.num_blocks == 0u) ? 0u : slot_after_compact;
+        out_plan.old_blocks = cur.num_blocks;
+        out_plan.new_start = pack_cur;
+        out_plan.new_blocks = need_blocks;
+        out_plan.compact_moves = std::move(moves_left);
+        return true;
+    }
+
+    // Path 3B: High-utilization zero-scratch split compaction around `slot` (guaranteed overlap-free).
+    // - Slots strictly left of `slot` slide LEFT to 0 (ascending start order).
+    // - Slots strictly right of `slot` slide RIGHT to total_blocks_ (descending start order).
+    // - `slot` slides LEFT to left_end (if > left_end), then expands RIGHT in-place up to right_start.
+    std::vector<ActiveSlot> left_s;
+    std::vector<ActiveSlot> right_s;
+    for (const auto& as : all_active) {
+        if (as.id == slot) continue;
+        if (as.start < cur.start_block) left_s.push_back(as);
+        else right_s.push_back(as);
+    }
+    std::sort(left_s.begin(), left_s.end(), [](const ActiveSlot& a, const ActiveSlot& b) {
+        return a.start < b.start;
+    });
+    std::sort(right_s.begin(), right_s.end(), [](const ActiveSlot& a, const ActiveSlot& b) {
+        return a.start > b.start;
+    });
+    out_plan.compact_moves.clear();
+    uint32_t left_end = 0u;
+    for (const auto& as : left_s) {
+        if (left_end < as.start) {
+            out_plan.compact_moves.push_back(BlockMove{as.id, as.start, left_end, as.len});
+        }
+        left_end += as.len;
+    }
+    uint32_t right_start = total_blocks_;
+    for (const auto& as : right_s) {
+        const uint32_t dst = right_start - as.len;
+        if (dst > as.start) {
+            out_plan.compact_moves.push_back(BlockMove{as.id, as.start, dst, as.len});
+        }
+        right_start = dst;
+    }
+    if (cur.start_block > left_end) {
+        out_plan.compact_moves.push_back(BlockMove{slot, cur.start_block, left_end, cur.num_blocks});
+    }
+    out_plan.ok = true;
+    out_plan.moved = true;
+    out_plan.in_place = true;
+    out_plan.old_start = left_end;
+    out_plan.old_blocks = cur.num_blocks;
+    out_plan.new_start = left_end;
+    out_plan.new_blocks = need_blocks;
+    return true;
+}
+
+void PagedKvBlockPool::commit_grow(uint32_t slot, const GrowPlan& plan) {
+    if (!plan.ok || slot >= num_slots_) {
+        throw std::logic_error("PagedKvBlockPool::commit_grow: invalid plan or slot");
+    }
+    for (const auto& mv : plan.compact_moves) {
+        if (mv.slot >= num_slots_ || slots_[mv.slot].num_blocks != mv.num_blocks ||
+            slots_[mv.slot].start_block != mv.old_start_block) {
+            throw std::logic_error("PagedKvBlockPool::commit_grow: stale compact move");
+        }
+        slots_[mv.slot].start_block = mv.new_start_block;
+    }
+    slots_[slot].start_block = plan.new_start;
+    slots_[slot].num_blocks = plan.new_blocks;
+    rebuild_free_list();
+    if (!check_invariants()) {
+        throw std::logic_error("PagedKvBlockPool::commit_grow: invariant violation");
+    }
+}
+
+void PagedKvBlockPool::release_slot(uint32_t slot) {
+    if (slot >= num_slots_) return;
+    if (slots_[slot].reserved_blocks > 0u) {
+        reserved_blocks_ -= std::min(reserved_blocks_, slots_[slot].reserved_blocks);
+    }
+    slots_[slot] = SlotExtent{};
+    rebuild_free_list();
+}
+
+bool PagedKvBlockPool::can_reserve(uint32_t slot, uint32_t total_tokens) const noexcept {
+    if (!initialized() || slot >= num_slots_) return false;
+    const uint32_t need = blocks_for_tokens(total_tokens);
+    if (cfg_.max_pages_per_slot > 0u && need > cfg_.max_pages_per_slot) return false;
+    const SlotExtent& sl = slots_[slot];
+    const uint32_t cur_eff = std::max(sl.num_blocks, sl.reserved_blocks);
+    if (need <= cur_eff) return true;
+    const uint32_t extra = need - cur_eff;
+    return admission_free_blocks() >= extra;
+}
+
+bool PagedKvBlockPool::reserve_slot(uint32_t slot, uint32_t total_tokens) noexcept {
+    if (!can_reserve(slot, total_tokens)) return false;
+    const uint32_t need = blocks_for_tokens(total_tokens);
+    SlotExtent& sl = slots_[slot];
+    if (need > sl.reserved_blocks) {
+        reserved_blocks_ += (need - sl.reserved_blocks);
+        sl.reserved_blocks = need;
+    }
+    return true;
+}
+
+void PagedKvBlockPool::release_reservation(uint32_t slot) noexcept {
+    if (slot >= num_slots_) return;
+    SlotExtent& sl = slots_[slot];
+    if (sl.reserved_blocks > 0u) {
+        reserved_blocks_ -= std::min(reserved_blocks_, sl.reserved_blocks);
+        sl.reserved_blocks = 0u;
+    }
+}
+
+bool PagedKvBlockPool::check_invariants() const noexcept {
+    if (!initialized()) return total_blocks_ == 0u && used_blocks_ == 0u && free_blocks_ == 0u;
+    struct Span {
+        uint32_t start;
+        uint32_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve(num_slots_ + free_list_.size());
+    uint32_t used = 0u;
+    uint32_t res_sum = 0u;
+    for (const auto& sl : slots_) {
+        res_sum += sl.reserved_blocks;
+        if (sl.num_blocks == 0u) continue;
+        if (uint64_t(sl.start_block) + uint64_t(sl.num_blocks) > uint64_t(total_blocks_)) return false;
+        used += sl.num_blocks;
+        spans.push_back(Span{sl.start_block, sl.start_block + sl.num_blocks});
+    }
+    uint32_t free_sum = 0u;
+    for (const auto& fe : free_list_) {
+        if (fe.len == 0u) return false;
+        if (uint64_t(fe.start) + uint64_t(fe.len) > uint64_t(total_blocks_)) return false;
+        free_sum += fe.len;
+        spans.push_back(Span{fe.start, fe.start + fe.len});
+    }
+    if (used != used_blocks_ || free_sum != free_blocks_ || used + free_sum != total_blocks_) return false;
+    if (res_sum != reserved_blocks_) return false;
+    // Free list must be strictly sorted and non-adjacent (fully coalesced).
+    for (size_t i = 1; i < free_list_.size(); ++i) {
+        if (free_list_[i - 1].start + free_list_[i - 1].len >= free_list_[i].start) return false;
+    }
+    // Union of active + free extents must partition [0 .. total_blocks) exactly with 0 gaps/overlaps.
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return a.start < b.start;
+    });
+    uint32_t cur = 0u;
+    for (const auto& sp : spans) {
+        if (sp.start != cur) return false;
+        cur = sp.end;
+    }
+    return cur == total_blocks_;
 }
 
 }  // namespace g2m

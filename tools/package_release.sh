@@ -82,7 +82,7 @@ if [[ -z "${OS_TAG}" ]]; then
 fi
 
 # Validate required build outputs exist (fail closed)
-for bin in g2m_server g2m_direct_tool; do
+for bin in g2m_server g2m_direct_tool g2m_pack_engram g2m_engram_keeper; do
     if [[ ! -x "${BUILD_DIR}/${bin}" ]]; then
         echo "ERROR: missing executable ${BUILD_DIR}/${bin} (build Release targets first)" >&2
         exit 1
@@ -94,14 +94,14 @@ if [[ ! -d "${BUILD_DIR}/tpc" ]]; then
     exit 1
 fi
 
-EXPECTED_TPC="$(awk '/set\(G2M_TPC_KERNELS/{f=1;next} /\)/{f=0} f && NF && $1 !~ /^#/{c++} END{print c+0}' "${REPO_ROOT}/tpc/CMakeLists.txt" 2>/dev/null || echo 181)"
-EXPECTED_TPC="${EXPECTED_TPC:-181}"
-if [[ "${EXPECTED_TPC}" -lt 1 ]]; then
-    EXPECTED_TPC=181
+EXPECTED_TPC="$(awk '/set\(G2M_TPC_(COMMON|DSV41|MISTRAL5)_KERNELS/{f=1;next} /\)/{f=0} f && NF && $1 !~ /^#/ && $1 !~ /^\$\{/{c++} END{print c+0}' "${REPO_ROOT}/tpc/CMakeLists.txt" 2>/dev/null || echo 241)"
+EXPECTED_TPC="${EXPECTED_TPC:-241}"
+if [[ "${EXPECTED_TPC}" -lt 241 ]]; then
+    EXPECTED_TPC=241
 fi
 TPC_COUNT="$(find "${BUILD_DIR}/tpc" -maxdepth 1 -type f -name '*.o' | wc -l | tr -d ' ')"
-if [[ "${TPC_COUNT}" -lt "${EXPECTED_TPC}" ]]; then
-    echo "ERROR: expected >= ${EXPECTED_TPC} compiled TPC .o kernels in ${BUILD_DIR}/tpc, found ${TPC_COUNT}" >&2
+if [[ "${TPC_COUNT}" -ne "${EXPECTED_TPC}" ]]; then
+    echo "ERROR: expected exact ${EXPECTED_TPC} compiled TPC .o kernels in ${BUILD_DIR}/tpc, found ${TPC_COUNT}" >&2
     exit 1
 fi
 
@@ -109,6 +109,8 @@ for req in \
     "${REPO_ROOT}/tools/scal-g2m.json" \
     "${REPO_ROOT}/tools/pack_dsv41_g2w.py" \
     "${REPO_ROOT}/tools/extract_dsv41_vision.py" \
+    "${REPO_ROOT}/tools/pack_mistral5_g2w.py" \
+    "${REPO_ROOT}/tools/extract_mistral5_vision.py" \
     "${REPO_ROOT}/LICENSE" \
     "${REPO_ROOT}/NOTICE" \
     "${REPO_ROOT}/README.md" \
@@ -131,17 +133,10 @@ mkdir -p \
     "${STAGE_DIR}/deploy"
 
 # 1. Binaries + convenience launcher wrapper (zero new G2M_* env vars)
-install -m 0755 "${BUILD_DIR}/g2m_server" "${STAGE_DIR}/bin/g2m_server"
-install -m 0755 "${BUILD_DIR}/g2m_direct_tool" "${STAGE_DIR}/bin/g2m_direct_tool"
-if [[ "${DO_STRIP}" -eq 1 ]] && command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "${STAGE_DIR}/bin/g2m_server" "${STAGE_DIR}/bin/g2m_direct_tool"
-fi
-for opt_bin in g2m_pack_engram g2m_engram_keeper; do
-    if [[ -x "${BUILD_DIR}/${opt_bin}" ]]; then
-        install -m 0755 "${BUILD_DIR}/${opt_bin}" "${STAGE_DIR}/bin/${opt_bin}"
-        if [[ "${DO_STRIP}" -eq 1 ]] && command -v strip >/dev/null 2>&1; then
-            strip --strip-unneeded "${STAGE_DIR}/bin/${opt_bin}"
-        fi
+for bin in g2m_server g2m_direct_tool g2m_pack_engram g2m_engram_keeper; do
+    install -m 0755 "${BUILD_DIR}/${bin}" "${STAGE_DIR}/bin/${bin}"
+    if [[ "${DO_STRIP}" -eq 1 ]] && command -v strip >/dev/null 2>&1; then
+        strip --strip-unneeded "${STAGE_DIR}/bin/${bin}"
     fi
 done
 
@@ -180,6 +175,8 @@ for opt_lut in dsv41_ep4_eplb4.json dsv41_ep4_placement.json; do
 done
 install -m 0755 "${REPO_ROOT}/tools/pack_dsv41_g2w.py" "${STAGE_DIR}/tools/pack_dsv41_g2w.py"
 install -m 0755 "${REPO_ROOT}/tools/extract_dsv41_vision.py" "${STAGE_DIR}/tools/extract_dsv41_vision.py"
+install -m 0755 "${REPO_ROOT}/tools/pack_mistral5_g2w.py" "${STAGE_DIR}/tools/pack_mistral5_g2w.py"
+install -m 0755 "${REPO_ROOT}/tools/extract_mistral5_vision.py" "${STAGE_DIR}/tools/extract_mistral5_vision.py"
 
 # 4. Vision Sidecar (explicitly excluding .venv, __pycache__, *.pyc)
 find "${REPO_ROOT}/tools/vision_sidecar" -maxdepth 1 -type f \
@@ -224,6 +221,8 @@ EOF
 
 # 7. CPU-only smoke check on staged binaries (zero HPU access)
 "${STAGE_DIR}/bin/g2m_server" --help >/dev/null
+"${STAGE_DIR}/bin/g2m_pack_engram" --help >/dev/null
+"${STAGE_DIR}/bin/g2m_engram_keeper" --help >/dev/null
 "${STAGE_DIR}/bin/gaudirun" --help >/dev/null
 
 # 8. Emit compressed tarball and SHA-256 checksum

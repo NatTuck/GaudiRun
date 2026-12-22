@@ -3,8 +3,9 @@
 // and compares every legacy configuration against v1 golden ELFs (real hardware executes udiv_4step correctly).
 // Every region is surrounded by 4 KiB 0xA5 guard bands in HBM that must survive every launch (0 out-of-bounds bytes).
 //
-// Usage (single Gaudi2 module):
-//   ./build/test_kv_abi_v2_device --module 0 [--v1-ref-dir=DIR] [--suite=legacy|fold|paged|all] [--obj-dir=DIR]
+// Usage (g2m_4a only, through the launch wrapper):
+//   bash tools/launch_g2m_4a.sh --allow-peer-external exec -- \
+//     ./build/test_kv_abi_v2_device --module 0 [--v1-ref-dir=DIR] [--suite=legacy|fold|paged|all] [--obj-dir=DIR]
 #include "g2m/direct_mme.hpp"
 #include "g2m/graph.hpp"
 #include "g2m/runtime.hpp"
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (mod_id < 0 || mod_id > 3) {
-                std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to modules 0..3 (got %d)\n", mod_id);
+                std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to g2m_4a modules 0..3 (got %d)\n", mod_id);
                 return 2;
             }
         } else if (a.rfind("--module=", 0) == 0) {
@@ -145,7 +146,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (mod_id < 0 || mod_id > 3) {
-                std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to modules 0..3 (got %d)\n", mod_id);
+                std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to g2m_4a modules 0..3 (got %d)\n", mod_id);
                 return 2;
             }
         } else if (a.rfind("--v1-ref-dir=", 0) == 0) {
@@ -168,7 +169,7 @@ int main(int argc, char** argv) {
         }
     }
     if (mod_id < 0 || mod_id > 3) {
-        std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to modules 0..3 (got %d)\n", mod_id);
+        std::fprintf(stderr, "[FAIL] test_kv_abi_v2_device is restricted to g2m_4a modules 0..3 (got %d)\n", mod_id);
         return 2;
     }
     if (suite != "all" && suite != "legacy" && suite != "fold" && suite != "paged" && suite != "sync_slope") {

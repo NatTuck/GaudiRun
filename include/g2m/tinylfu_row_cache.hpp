@@ -8,7 +8,7 @@
 //   - Flat layout supports BOTH private heap AND MAP_SHARED | MAP_ANONYMOUS cross-process
 //     sharing across forked worker processes (pthread_mutex_t with PTHREAD_PROCESS_SHARED).
 //   - Two-phase shard-batched API: ZERO I/O is ever performed while holding a shard lock.
-//   - ZERO model-specific symbols, ZERO MADV_HUGEPAGE, ZERO env vars.
+//   - ZERO model-specific symbols, ZERO huge-page madvise hints, ZERO env vars.
 #pragma once
 
 #include <atomic>

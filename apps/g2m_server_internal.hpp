@@ -1,24 +1,18 @@
 #pragma once
 
-#include "g2m/direct_mme.hpp"
+#include "g2m/serving_frontend.hpp"
+#include "g2m/dsv41_backend.hpp"
 #include "g2m/dsv41_chat_codec.hpp"
+#include "g2m/dsv41_control_laws.hpp"
 #include "g2m/dsv41_engine.hpp"
+#include "g2m/direct_mme.hpp"
 #include "g2m/ep_comm.hpp"
 #include "g2m/graph.hpp"
-#include "g2m/guided_decoding.hpp"
-#include "g2m/prefix_radix_cache.hpp"
 #include "g2m/prompt_lookup.hpp"
 #include "g2m/runtime.hpp"
 #include "g2m/shm_coord.hpp"
 #include "g2m/spec_sampling.hpp"
-#include "g2m/tokenizer.hpp"
-
-#include "g2m/circuit_breaker.hpp"
-#include "g2m/dsv41_backend.hpp"
-#include "g2m/flight_recorder.hpp"
-#include "g2m/phase4a_control_laws.hpp"
 #include "g2m/telemetry.hpp"
-#include "g2m/vision_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,40 +39,17 @@ using g2m::ParkResumeMatch;
 using g2m::ParkCompactMove;
 using g2m::LazyParkTable;
 
-constexpr int kMaxSlotsPerRank = 64;     // Wave 5b live user streams upper bound per card (FB96 C32 + FB128 C64 on TP4)
-constexpr int kDefaultSlotsPerRank = 8;  // default live user streams per card (preserves 32K/128K KV budget)
-constexpr uint32_t kMaxRpcTokens = 1048576;      // P9-2: up to 1M tokens for ShadowKV long-context prefill!
+constexpr int kMaxSlotsPerRank = kFrontendMaxSlotsPerRank;
+constexpr int kDefaultSlotsPerRank = kFrontendDefaultSlotsPerRank;
+constexpr uint32_t kMaxRpcTokens = kFrontendMaxRpcTokens;
 constexpr uint32_t kMaxPromptLpTokens = 270336;  // Prompt logprobs RPC buffer cap (eval_ppl <= 128K + 256K Replay gate)
 constexpr uint32_t kMaxDpPfTokens = 131072;      // Parallel DP equal-length prompt prefill cap
 constexpr uint32_t kMaxRadixBlocks = kMaxRpcTokens / PrefixKvLayout::kBlockTokens;  // 4096 blocks @ 1M
-constexpr int kMaxRpcVlSpans = 64;  // Up to 64 images or 32+ video frames per prompt
-constexpr size_t kMaxGuidedSpecBytes = 524288;  // Post-9 L3-B: up to 512 KiB canonical JSON/Tool schema spec per request (+0 B HBM, host anon mmap only)
+constexpr int kMaxRpcVlSpans = kFrontendMaxRpcVlSpans;
+constexpr size_t kMaxGuidedSpecBytes = kFrontendMaxGuidedSpecBytes;
 
-struct RpcVlSpan {
-    int32_t start_pos = 0;
-    int32_t n_tokens = 0;
-    uint64_t n_bytes = 0;
-    uint8_t sha256[32]{};
-    char shm_path[128]{};
-};
-
-struct SamplingParams {
-    float temperature = 0.0f;
-    float top_p = 1.0f;
-    int32_t top_k = 0;
-    float repetition_penalty = 1.0f;
-    float presence_penalty = 0.0f;
-    float frequency_penalty = 0.0f;
-    uint64_t seed = 0;
-    uint8_t want_logprobs = 0;
-
-    bool has_penalties() const {
-        return std::fabs(repetition_penalty - 1.0f) > 1e-5f ||
-               std::fabs(presence_penalty) > 1e-5f ||
-               std::fabs(frequency_penalty) > 1e-5f;
-    }
-    bool need_cpu_logits() const { return temperature > 1e-4f || has_penalties() || want_logprobs != 0; }
-};
+using g2m::RpcVlSpan;
+using g2m::SamplingParams;
 
 struct SlotHistory {
     std::unordered_set<int32_t> prompt_set;
@@ -169,6 +140,9 @@ struct alignas(64) ServerRpcBoard {
     int32_t pfx_evict_cnt = 0;
     int32_t pfx_evict_slots[512]{};
     uint8_t pfx_evict_is_ckpt[512]{};
+    uint8_t pfx_load_rank_ok[kMaxRanks]{};
+    int32_t pfx_load_ok = 0;
+    uint64_t host_kv_private_budget_bytes = 0;
 
     // Prefix SHM pool startup handshake (Rank 0 -> Workers 1..W-1)
     uint8_t pfx_pool_enabled = 0;
@@ -327,92 +301,24 @@ struct alignas(64) ServerRpcBoard {
     std::atomic<uint32_t> engram_using_uring{0};
     std::atomic<uint32_t> engram_direct_io_active{0};
     std::atomic<uint32_t> engram_using_avx512{0};
+    // Issue #5 P1-5: host RAM claimed by sibling subsystems (prefix cache + host KV) & headroom verdict
+    std::atomic<uint64_t> engram_other_claim_bytes{0};
+    std::atomic<uint8_t> engram_headroom_insufficient{0};
     std::atomic<uint32_t> shutdown_requested{0};
     std::atomic<uint32_t> quit_acked_mask{0};
 };
 
-struct ServerArgs {
-    std::vector<int> modules = {0, 1, 2, 3, 4, 5, 6, 7};
-    std::string weight_dir = "/dev/shm/g2m/dsv41_ep8";
-    std::string ckpt_dir = "/mnt/dsv41/DeepSeek-V4.1-Flash";
-    std::string engram_meta = "/dev/shm/g2m/engram_meta.bin";
-    std::string engram_pack_path;
-    std::string engram_residency = "auto";
-    int engram_residency_reserve_gb = 32;
-    double engram_min_residency = 0.95;
-    double engram_cache_gb = 0.0;
-    bool engram_cache_share = true;
-    std::string engram_io_engine = "auto";
-    std::string engram_direct_io = "auto";
-    int engram_io_qd = 0;
-    std::string mme_desc_dir = "./mme_descs";
-    std::string scal_cfg;
-    std::string tpc_obj_dir;
-    std::string dfly2_dir;
-    int dfly2_topk = 3;
-    std::string host = "0.0.0.0";
-    std::string served_name = "DeepSeek-V4.1-Flash";
-    std::string api_key;
-    int port = 8080;
-    int max_seq_len = 32768;
-    int max_prefill = 256;       // engine chunk buffer size (256 -> fast pf256_ chunked prefill!)
-    int max_slots = kDefaultSlotsPerRank;
-    int max_queue = 64;
-    bool max_queue_set = false;
-    int default_max_tokens = 32768;
-    int keepalive_sec = 10;
-    int coalesce_ms = 2;
-    bool coalesce_ms_set = false;
-    std::string profile;
-    bool dspark = true;
-    std::string flight_recorder_path;
-    bool circuit_breaker = false;
-    int cb_max_cycles = 3;
-    int cb_min_span = 32;
-    int cb_max_nudges = 0;
-    std::string cb_snapshot_path;
-    std::string kv_trace_path;  // Phase 4A W0.2 diagnostic CLI (--kv-trace PATH, default OFF)
-    int host_kv_hbm_rows = 0;   // Phase 4A W2 diagnostic CLI (--host-kv-hbm-rows N, 0 -> default 4096)
-    int kv_paged = -1;          // Phase 4A W3 diagnostic CLI (--kv-paged 0|1, -1 = auto)
-    bool fb128_force_f2 = false;  // Phase 4A W5b diagnostic CLI (--fb128-mode auto|f2)
-    // Phase 6 W2.3 (Topic 5A): Cross-instance Peer-RO /dev/shm prefix sharing CLI (0 new G2M_* env vars!)
-    std::string prefix_shm_name;
-    std::vector<std::string> prefix_peer_shms;
-    bool prefix_peer_auto = true;
-    bool hcl_fp32 = false;  // Phase 6 W3.2 opt-in CLI (--hcl-fp32): FP32 MoE AR/RS on 8-card Form A
-    std::string c1_tree_mode = "auto";  // Phase 8 W1 CLI (--c1-tree-mode auto|n6|n8|n12|fixed6|fixed8|fixed12)
-    // Phase 9A Multimodal & Anti-Stall SLA CLI (0 new G2M_* env vars!)
-    std::string vision_endpoint;           // --vision-endpoint unix:///tmp/g2m_vision.sock | http://host:port
-    std::string vision_fallback_endpoint;  // --vision-fallback-endpoint unix:///tmp/g2m_vision.sock
-    std::string bias_vl_path;              // --bias-vl /dev/shm/g2m/vision/bias_vl.bin (auto when vision enabled; empty -> +0 B HBM!)
-    int ep8_dyn_replicas = -1;             // --ep8-dyn-replicas -1/0/4/8 (-1=auto on 8c Track B, 0 on 4c Track C / Track A)
-    int vision_timeout_ms = 180000;        // --vision-timeout-ms N (3 min default for multi-image CPU/video batches)
-    int max_decompress_mb = 64;            // --max-decompress-mb N (Zip-Bomb cap for gzip/zstd + HTTP payload)
-    int chunk_active_slice_toks = 0;       // --chunk-active-slice-toks N (0 -> auto calibrated Gate 9 anti-stall slice)
-    // Post-9 L2 + L3 CLI controls (ZERO net new G2M_* env vars!)
-    int64_t prefix_cache_mb = -1;          // --prefix-cache-mb N (-1 = fall back to sealed G2M_PREFIX_CACHE_MB)
-    std::string prefix_disk_dir;           // --prefix-disk-dir PATH (empty = fall back to sealed G2M_PREFIX_DISK_DIR)
-    int64_t prefix_disk_max_mb = 16384;    // --prefix-disk-max-mb N (default 16 GiB, 0 = unlimited)
-    bool prefix_disk_async = true;         // --prefix-disk-async 0|1 (default 1)
-    int prefix_disk_io_threads = 4;        // --prefix-disk-io-threads N (default 4)
-    std::string prefix_disk_fp_salt;       // --prefix-disk-fp-salt STR (diagnostic model-fingerprint salt)
-    int prompt_lookup = 1;                 // --prompt-lookup 0|1 (default 1 when DSpark enabled)
-    bool guided_decoding = true;           // --guided-decoding 0|1 (default 1)
-    // Post-9 P10-B2: Smart Dynamic N with True Physical Bucket Shrinking (0 new G2M_* env vars!)
-    std::string smart_dyn_k_mode = "auto"; // --smart-dyn-k auto|off|fixed1|fixed2|fixed3|fixed4|fixed6
-    // Post-9 L6: Production teardown & RoCE sysfs telemetry CLI flags (0 new G2M_* env vars!)
-    int shutdown_timeout_sec = 30;         // --shutdown-timeout-sec N (1..120, default 30s for 8-card /dev/accel scrub)
-    std::string roce_sysfs_dir = "/sys/class/infiniband";  // --roce-sysfs-dir PATH
-};
+// ServerArgs & server_env_* live in g2m/serving_frontend.hpp (L2 model-agnostic ABI)
+using g2m::ServerArgs;
+using g2m::server_env_int;
+using g2m::server_env_int64;
+using g2m::server_env_str;
+using g2m::server_env_double;
 
 struct LocalPrefixStore {
     std::unordered_map<uint64_t, PrefixKvSnapshot> snapshots;
 };
 
-int server_env_int(const char* name, int def);
-int64_t server_env_int64(const char* name, int64_t def);
-std::string server_env_str(const char* name, const char* def = "");
-double server_env_double(const char* name, double def);
 int server_replay_tail();
 
 // Per-DP-leader Guided FSM runtime bundle (all host RAM, +0 B HBM, 0 overhead when slot_guided[s] == nullptr).
@@ -532,44 +438,8 @@ void execute_rpc_command(Dsv41Engine& engine, ShmCoord& coord, int rank, ServerR
 // ---- L6 Decomposed Server Helpers (g2m_server_cli.cpp) ----
 using ojson = nlohmann::ordered_json;
 
-// Issue #5 P0-4: per-request prompt-cache source classification for [req #...] logs & usage.prompt_cache_timing.
-enum class PromptCacheSource : uint8_t {
-    None = 0,
-    Parked = 1,
-    Radix = 2,
-};
-
-inline const char* prompt_cache_source_str(uint8_t src) noexcept {
-    switch (static_cast<PromptCacheSource>(src)) {
-        case PromptCacheSource::Parked: return "parked";
-        case PromptCacheSource::Radix:  return "radix";
-        default:                        return "none";
-    }
-}
-
-struct RequestState {
-    uint64_t id = 0;
-    std::vector<int32_t> prompt_ids;
-    std::vector<VlPrefixSpan> vl_prefix_spans;
-    std::vector<ParkedVlSpan> vl_parked_spans;
-    std::vector<RpcVlSpan> vl_rpc_spans;
-    std::shared_ptr<VisionSidecarClient> vl_client;
-    std::vector<std::pair<std::string, std::string>> vl_shm_leases;  // (endpoint, shm_path)
-    std::atomic<bool> vl_shm_released{false};
-    int max_tokens = 256;
-    SamplingParams sp{};
-    bool ignore_eos = false;
-    bool enable_thinking = false;
-    bool parse_tools = false;
-    bool parallel_tool_calls = true;
-    bool include_stream_usage = false;
-    int req_prompt_logprobs = -1;
-    int req_logprobs = 0;
-    bool return_tokens_as_token_ids = false;
-    std::vector<std::string> stop_seqs;
-    uint64_t rng_state = 1;
-
-    // Runtime tracking (mutated only by scheduler thread)
+struct RequestState : public g2m::FrontendRequest {
+    // DSV4.1 scheduler-only tracking (mutated only by scheduler thread)
     int pos = 0;
     int gen_count = 0;
     int32_t last_tok = 0;
@@ -590,11 +460,9 @@ struct RequestState {
     uint64_t prefix_pin_owner_id = 0;
     std::vector<int32_t> gen_committed;
     g2m::PromptLookupDrafter lookup;
-    g2m::PromptLookupAdaptiveGate pl_gate{};     // Post-9 L3-A: copy-momentum & false-positive backoff gate
-    g2m::SpecTreeAdaptiveController tree_ctl{};  // Phase 8 W1.3: per-stream unbiased EWMA + E[N]/C(N) adaptive tree controller
-    g2m::DynKSlotTracker dyn_k_slot{};           // Post-9 P10-B2: unbiased right-censored EWMA + mtp2.conf tracker (+0 B HBM)
-    std::string guided_wire_spec;                // Post-9 L3-B: canonical JSON/Schema/DSML guided spec (empty = 0% overhead)
-    bool guided_need_tok0 = false;               // Post-9 L3-B: true when Token 0 must be grammar-checked during prefill
+    g2m::PromptLookupAdaptiveGate pl_gate{};
+    g2m::SpecTreeAdaptiveController tree_ctl{};
+    g2m::DynKSlotTracker dyn_k_slot{};
     bool c1_replicated = false;
     bool prefilling = false;
     int pf_off = 0;
@@ -607,71 +475,6 @@ struct RequestState {
     RequestCircuitGuard cb;
     std::vector<int32_t> cb_tokens;
     bool cb_tripped = false;
-    std::chrono::steady_clock::time_point t_enqueued;
-    std::chrono::steady_clock::time_point t_first_tok;
-    std::chrono::steady_clock::time_point t_last_tok;  // Mutated only by delivery thread (rolling ITL telemetry)
-    bool has_last_tok = false;
-    std::atomic<bool> has_first_tok{false};
-
-    // Producer-consumer token delivery (scheduler -> HTTP handler thread)
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<int32_t> out_q;
-    std::deque<float> out_lp_q;
-    std::vector<PromptTokenLogprob> prompt_lps;
-    bool finished = false;
-    std::string finish_reason = "length";
-    std::atomic<bool> cancelled{false};
-    std::atomic<bool> stop_keep_cache{false};
-    std::atomic<int> cached_prompt_tokens{0};
-    std::atomic<uint64_t> restore_us{0};
-    std::atomic<uint64_t> stage_upload_us{0};
-    std::atomic<uint64_t> tail_prefill_us{0};
-    std::atomic<uint8_t> cache_source{0};
-    std::atomic<bool> prefill_stage_used{false};
-
-    ~RequestState() { release_vl_shm(); }
-
-    void release_vl_shm() noexcept {
-        if (vl_shm_leases.empty() || !vl_client) return;
-        bool expect = false;
-        if (!vl_shm_released.compare_exchange_strong(expect, true, std::memory_order_acq_rel)) return;
-        try {
-            std::unordered_map<std::string, std::vector<std::string>> by_ep;
-            for (const auto& kv : vl_shm_leases) by_ep[kv.first].push_back(kv.second);
-            for (const auto& kv : by_ep) vl_client->release_spans(kv.first, kv.second);
-        } catch (...) {
-        }
-        vl_shm_leases.clear();
-        for (auto& rs : vl_rpc_spans) rs.shm_path[0] = '\0';
-    }
-
-    uint64_t next_seed() {
-        rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
-        return rng_state;
-    }
-
-    void push_tokens_batch(const int32_t* toks, const float* lps, int n, bool done, const char* reason = nullptr) {
-        {
-            std::lock_guard lk(mu);
-            for (int i = 0; i < n; ++i) {
-                if (toks[i] >= 0) {
-                    out_q.push_back(toks[i]);
-                    out_lp_q.push_back(lps ? lps[i] : 0.0f);
-                }
-            }
-            if (done) {
-                finished = true;
-                if (reason) finish_reason = reason;
-            }
-        }
-        cv.notify_one();
-    }
-
-    void push_token(int32_t tok, bool done, const char* reason = nullptr, float lp = 0.0f) {
-        const int n = (tok >= 0) ? 1 : 0;
-        push_tokens_batch(&tok, &lp, n, done, reason);
-    }
 };
 
 struct PendingDelivery {
@@ -683,9 +486,15 @@ struct PendingDelivery {
     const char* reason = nullptr;
 };
 
-std::vector<int> parse_modules(const std::string& s);
-bool parse_server_args(int argc, char** argv, ServerArgs& args, int& exit_code);
-void append_json_escaped_ascii(std::string& dst, std::string_view s);
+using g2m::parse_modules;
+using g2m::parse_server_args;
+using g2m::append_json_escaped_ascii;
+using g2m::round_bucket;
+// Issue #5 P0-4: prompt-cache source classification (L2 contract re-exported for sched/routes).
+using g2m::PromptCacheSource;
+using g2m::prompt_cache_source_str;
+bool validate_dsv41_server_args(const ServerArgs& args, int& exit_code);
+int run_dsv41_server(ServerArgs& args);
 std::string format_deepseek_chat(const ojson& messages, const ojson* tools, const ojson* response_format,
                                  const Tokenizer& tok, bool enable_thinking, int reasoning_effort,
                                  const std::string& tool_choice_mode = "auto",
@@ -696,7 +505,6 @@ dsv41_codec::VlEncodedChat format_deepseek_chat_vl(const ojson& messages, const 
                                                    const std::string& tool_choice_mode = "auto",
                                                    const std::string& forced_tool_name = {},
                                                    bool parallel_tool_calls = true);
-int round_bucket(int max_slot_plus_1, int slots_per_rank);
 void publish_rank_telemetry(const Dsv41Engine& engine, int rank, ServerRpcBoard* rpc);
 
 }  // namespace srv_detail

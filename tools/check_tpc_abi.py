@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Static TPC kernel ABI guard: verifies every k_.<field> call in src/*.cpp matches
-the exact tensor and scalar parameter counts of `void main(...)` in tpc/kernels/*.c."""
+the exact tensor and scalar parameter counts of `void main(...)` in tpc/kernels/**/*.c."""
 import glob
 import os
 import re
 import sys
 
 
-def main() -> int:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def scan_kernel_params(root: str) -> dict:
     kparams = {}
-    for path in sorted(glob.glob(os.path.join(root, "tpc", "kernels", "*.c"))):
+    pattern = os.path.join(root, "tpc", "kernels", "**", "*.c")
+    for path in sorted(glob.glob(pattern, recursive=True)):
         txt = open(path, encoding="utf-8", errors="ignore").read()
         m = re.search(r"void\s+main\s*\(([^)]*)\)", txt, re.S)
         if not m:
@@ -20,14 +20,17 @@ def main() -> int:
         scalars = [a for a in args if not a.startswith("tensor ")]
         kname = os.path.splitext(os.path.basename(path))[0]
         kparams[kname] = (n_tensors, len(scalars), scalars)
+    return kparams
 
-    eng_path = os.path.join(root, "src", "dsv41_engine.cpp")
+
+def check_engine_sources(root: str, kparams: dict, loader_rel: str, src_glob: str, errors: list) -> int:
+    eng_path = os.path.join(root, loader_rel)
+    if not os.path.isfile(eng_path):
+        return 0
     eng = open(eng_path, encoding="utf-8").read()
     fmap = dict(re.findall(r'k_\.(\w+)\s*=\s*ld\("([^"]+)"\)', eng))
-
-    errors = []
     checked = 0
-    for sp in sorted(glob.glob(os.path.join(root, "src", "*.cpp"))):
+    for sp in sorted(glob.glob(os.path.join(root, src_glob))):
         lines = open(sp, encoding="utf-8").readlines()
         sdef = {}
         tdef = {}
@@ -54,6 +57,21 @@ def main() -> int:
                 errors.append(f"{rel}:{i} k_.{fld} ({kname}): passed {sarg}[{got_s}] vs kernel expects {exp_s} {sc}")
             if got_t != -1 and got_t != exp_t:
                 errors.append(f"{rel}:{i} k_.{fld} ({kname}): passed {targ}[{got_t}] vs kernel expects {exp_t}")
+    return checked
+
+
+def main() -> int:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    kparams = scan_kernel_params(root)
+    engines = [
+        (os.path.join("src", "dsv41_engine.cpp"), os.path.join("src", "dsv41_*.cpp")),
+        (os.path.join("src", "mistral5_engine.cpp"), os.path.join("src", "mistral5_*.cpp")),
+        (os.path.join("src", "vision_encoder.cpp"), os.path.join("src", "vision_encoder.cpp")),
+    ]
+    errors = []
+    checked = 0
+    for loader_rel, src_glob in engines:
+        checked += check_engine_sources(root, kparams, loader_rel, src_glob, errors)
 
     print(f"[check_tpc_abi] checked {checked} call sites across {len(kparams)} kernels")
     if errors:

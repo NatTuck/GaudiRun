@@ -4,6 +4,7 @@
 #include "g2m/compact_kv_codec.hpp"
 #include "g2m/mme_selector_guards.hpp"
 #include "g2m/numeric.hpp"
+#include "g2m/plan_builder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -161,59 +162,7 @@ inline DirectTpcTensor t_idx_sc_quad(const Dsv41KvCache& kv, int s, int slot, ui
     return t2(kv.idx_sc_addr(s, slot), DType::U8, 16u, max_cmp / 4u);
 }
 
-struct SobTracker {
-    int next_sob = 0;
-    int last_sob = -1;
-    uint32_t last_credits = 0;
-
-    uint32_t add_tpc(DirectPlan& pl, uint64_t isa, std::span<const DirectTpcTensor> ts,
-                     std::span<const uint32_t> srfs, uint32_t rows, bool is_final = false,
-                     int wait_sob_override = -2, uint32_t wait_tgt_override = 0, uint32_t tpcs = 24,
-                     std::span<const int> t_tags = {}, std::span<const int> s_tags = {}) {
-        const int wsob = (wait_sob_override == -2) ? last_sob : wait_sob_override;
-        const uint32_t wtgt = (wait_sob_override == -2) ? last_credits : wait_tgt_override;
-        const int ssob = is_final ? -1 : next_sob++;
-        const uint32_t active = std::min(tpcs, rows);
-        pl.add_tpc_grid(isa, ts, srfs, {rows, 1, 1, 1, 1}, /*split_dim=*/0, tpcs, wsob, wtgt, ssob,
-                        0xa, t_tags, 0, s_tags);
-        if (!is_final) {
-            last_sob = ssob;
-            last_credits = active;
-        }
-        return active;
-    }
-
-    uint32_t add_tpc_into(DirectPlan& pl, uint64_t isa, std::span<const DirectTpcTensor> ts,
-                          std::span<const uint32_t> srfs, uint32_t rows, int wsob, uint32_t wtgt,
-                          int ssob, uint32_t tpcs = 24,
-                          std::span<const int> t_tags = {}, std::span<const int> s_tags = {},
-                          int override_fence = -1, uint32_t tpc_start = 0) {
-        const uint32_t active = std::min(std::min(tpcs, 24u - tpc_start), rows);
-        pl.add_tpc_grid(isa, ts, srfs, {rows, 1, 1, 1, 1}, /*split_dim=*/0, tpcs, wsob, wtgt, ssob,
-                        0xa, t_tags, 0, s_tags, override_fence, tpc_start);
-        return active;
-    }
-
-    uint32_t add_mme(DirectPlan& pl, const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64_t c0,
-                     bool is_final = false, int wait_sob_override = -2, uint32_t wait_tgt_override = 0,
-                     std::array<int, 4> ptags = {-1, -1, -1, -1}) {
-        const int wsob = (wait_sob_override == -2) ? last_sob : wait_sob_override;
-        const uint32_t wtgt = (wait_sob_override == -2) ? last_credits : wait_tgt_override;
-        const int ssob = is_final ? -1 : next_sob++;
-        pl.add_mme(tmpl, a, b, c0, 0, wsob, wtgt, ssob, ptags);
-        if (!is_final) {
-            last_sob = ssob;
-            last_credits = tmpl.signal_count;
-        }
-        return tmpl.signal_count;
-    }
-
-    uint32_t add_mme_into(DirectPlan& pl, const MmeTemplate& tmpl, uint64_t a, uint64_t b, uint64_t c0,
-                          int wsob, uint32_t wtgt, int ssob, std::array<int, 4> ptags = {-1, -1, -1, -1}) {
-        pl.add_mme(tmpl, a, b, c0, 0, wsob, wtgt, ssob, ptags);
-        return tmpl.signal_count;
-    }
-};
+using g2m::SobTracker;
 
 inline void finish_draft_conf(DirectRuntime& rt,
                               uint64_t mtp_conf_addr,

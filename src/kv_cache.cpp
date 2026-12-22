@@ -115,7 +115,7 @@ std::unique_ptr<DeviceBuffer> upload_f32(const Device& dev, const Stream& st, co
 }
 }  // namespace
 
-void Dsv41RopeTables::init(const Device& dev, const Stream& st, int max_seq_len, bool half_width, bool use_2d) {
+void RopeTables::init(const Device& dev, const Stream& st, int max_seq_len, bool half_width, bool use_2d) {
     max_pos = max_seq_len;
     dim0 = half_width ? 32u : 64u;
     decomposed_2d = use_2d;
@@ -483,10 +483,10 @@ void IdxPagePool::release_stage() {
 }
 
 // ============================================================================
-// Dsv41KvCache
+// CompressedKvCache
 // ============================================================================
 
-void Dsv41KvCache::init(const Device& dev, const Stream& st, int max_seq, int slots, bool compact_cmp_en,
+void CompressedKvCache::init(const Device& dev, const Stream& st, int max_seq, int slots, bool compact_cmp_en,
                         int host_offload_hbm_rows, bool compact_idx_en, bool index_mirror_en, bool compact_win_en,
                         bool stream_idx_mirror_en, bool paged_idx_en) {
     max_seq_len = max_seq;
@@ -609,7 +609,7 @@ void Dsv41KvCache::init(const Device& dev, const Stream& st, int max_seq, int sl
     reset(dev, st);
 }
 
-void Dsv41KvCache::init_paged_pool(const Device& dev, const Stream& st, int num_frames) {
+void CompressedKvCache::init_paged_pool(const Device& dev, const Stream& st, int num_frames) {
     if (!paged_idx) return;
     idx_pool.init(dev, st, max_slots, num_frames);
     const int P = idx_pool.num_frames();
@@ -653,7 +653,7 @@ void Dsv41KvCache::init_paged_pool(const Device& dev, const Stream& st, int num_
     }
 }
 
-bool Dsv41KvCache::borrow_prefill_stage(DirectRuntime& rt, const Stream& st, int total_tokens, int slot) {
+bool CompressedKvCache::borrow_prefill_stage(DirectRuntime& rt, const Stream& st, int total_tokens, int slot) {
     if (!has_prefill_stage() || total_tokens <= 0 || total_tokens > stage_max_seq) return false;
     if (!paged_idx) return true;
 
@@ -708,7 +708,7 @@ bool Dsv41KvCache::borrow_prefill_stage(DirectRuntime& rt, const Stream& st, int
     return true;
 }
 
-void Dsv41KvCache::release_prefill_stage() {
+void CompressedKvCache::release_prefill_stage() {
     if (!paged_idx) return;
     idx_pool.release_stage();
     stage_active_r2 = 0;
@@ -719,7 +719,7 @@ void Dsv41KvCache::release_prefill_stage() {
     }
 }
 
-bool Dsv41KvCache::borrow_solo_region(DirectRuntime& rt, const Stream& st, int active_slots) {
+bool CompressedKvCache::borrow_solo_region(DirectRuntime& rt, const Stream& st, int active_slots) {
     if (!has_solo_region()) return false;
     if (!paged_idx) return true;
     uint64_t base = 0ull;
@@ -728,17 +728,17 @@ bool Dsv41KvCache::borrow_solo_region(DirectRuntime& rt, const Stream& st, int a
     }
     if (base != solo_cmp_kv_addr[0]) {
         idx_pool.release_solo();
-        throw std::logic_error("Dsv41KvCache::borrow_solo_region: SoloRegion top-of-pool address invariant violated");
+        throw std::logic_error("CompressedKvCache::borrow_solo_region: SoloRegion top-of-pool address invariant violated");
     }
     return true;
 }
 
-void Dsv41KvCache::release_solo_region() {
+void CompressedKvCache::release_solo_region() {
     if (!paged_idx) return;
     idx_pool.release_solo();
 }
 
-void Dsv41KvCache::reset(const Device& /*dev*/, const Stream& st, DirectRuntime* rt) {
+void CompressedKvCache::reset(const Device& /*dev*/, const Stream& st, DirectRuntime* rt) {
     if (rt != nullptr && zero_u8_kern_ != 0ull && arena && ((arena->size() & 255ull) == 0ull)) {
         if (!reset_arena_plan_) {
             reset_arena_plan_ = std::make_unique<DirectPlan>(*rt);
@@ -784,15 +784,15 @@ void Dsv41KvCache::reset(const Device& /*dev*/, const Stream& st, DirectRuntime*
     }
 }
 
-Dsv41KvCache::Dsv41KvCache() = default;
-Dsv41KvCache::~Dsv41KvCache() = default;
-void Dsv41KvCache::set_zero_kernel(uint64_t isa) {
+CompressedKvCache::CompressedKvCache() = default;
+CompressedKvCache::~CompressedKvCache() = default;
+void CompressedKvCache::set_zero_kernel(uint64_t isa) {
     zero_u8_kern_ = isa;
     reset_arena_plan_.reset();
     reset_slot_plan_.reset();
 }
 
-void Dsv41KvCache::reset_slot(const Device& /*dev*/, const Stream& st, int slot, DirectRuntime* rt) {
+void CompressedKvCache::reset_slot(const Device& /*dev*/, const Stream& st, int slot, DirectRuntime* rt) {
     if (slot < 0 || slot >= max_slots) return;
     // Phase 9B W9B.2: 24-TPC 3D-strided zeroing kernel replaces 51-57 sequential synMemsetD32Async + stream syncs!
     const uint64_t win_stride = (kNumLayers > 1) ? (win_kv_addr[1] - win_kv_addr[0]) : 0ull;

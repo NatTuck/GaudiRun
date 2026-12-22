@@ -1116,6 +1116,151 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// regex: Tekken v15 (Mistral / NemoChonk)
+// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|
+// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|
+//  ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static std::vector<size_t> unicode_regex_split_custom_tekken_v15(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        auto _get_cpt = [&] (const size_t pos) -> uint32_t {
+            return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : 0;
+        };
+        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
+            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
+        };
+        auto _is_word = [] (unicode_cpt_flags f) -> bool {
+            return f.is_letter || f.is_accent_mark;
+        };
+
+        size_t _prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) -> size_t {
+            assert(_prev_end <= end && end <= offset_end);
+            size_t len = end - _prev_end;
+            if (len > 0) bpe_offsets.push_back(len);
+            _prev_end = end;
+            return len;
+        };
+
+        for (size_t pos = offset_ini; pos < offset_end; ) {
+            const uint32_t cpt = _get_cpt(pos);
+            const auto flags = _get_flags(pos);
+
+            // Branches 1 & 2 (exact Tekken v15 CamelCase / case-transition semantics):
+            //   1) [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+            //   2) [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+            // Set A = _is_word && !is_lowercase; Set B = _is_word && !is_uppercase.
+            if (_is_word(flags) ||
+                (!(cpt == '\r' || cpt == '\n' || flags.is_letter || flags.is_number) &&
+                 _is_word(_get_flags(pos + 1)))) {
+                if (!_is_word(flags)) pos++;
+                const size_t word_start = pos;
+                size_t pA = word_start;
+                while (pA < offset_end) {
+                    const auto f = _get_flags(pA);
+                    if (_is_word(f) && !f.is_lowercase) {
+                        ++pA;
+                    } else {
+                        break;
+                    }
+                }
+                if (pA < offset_end && _is_word(_get_flags(pA)) && !_get_flags(pA).is_uppercase) {
+                    // Branch 1 succeeds without backtracking: A* then maximal B+ (stops before next uppercase).
+                    size_t pB = pA;
+                    while (pB < offset_end) {
+                        const auto f = _get_flags(pB);
+                        if (_is_word(f) && !f.is_uppercase) {
+                            ++pB;
+                        } else {
+                            break;
+                        }
+                    }
+                    pos = pB;
+                } else {
+                    // Backtrack A* to the last codepoint that also belongs to B (e.g. CJK/Lo/Lm/M).
+                    size_t last_b = pA;
+                    while (last_b > word_start) {
+                        if (!_get_flags(last_b - 1).is_uppercase) break;
+                        --last_b;
+                    }
+                    // If found, Branch 1 matches [word_start, last_b); otherwise Branch 2 matches [word_start, pA).
+                    pos = (last_b > word_start) ? last_b : pA;
+                }
+                _add_token(pos);
+                continue;
+            }
+
+            // Branches 3 & 4: right-aligned 3-digit grouping \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+            if (flags.is_number) {
+                size_t run_end = pos;
+                while (_get_flags(run_end).is_number) run_end++;
+                size_t rem = (run_end - pos) % 3;
+                size_t step = (rem == 0) ? 3 : rem;
+                while (pos < run_end) {
+                    pos += step;
+                    _add_token(pos);
+                    step = 3;
+                }
+                continue;
+            }
+
+            // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            auto flags2 = (cpt == ' ' ? _get_flags(pos + 1) : flags);
+            if (!(flags2.is_whitespace || flags2.is_letter || flags2.is_number) && flags2.as_uint()) {
+                pos += (cpt == ' ');
+                while (!(flags2.is_whitespace || flags2.is_letter || flags2.is_number) && flags2.as_uint()) {
+                    flags2 = _get_flags(++pos);
+                }
+                uint32_t cpt2 = _get_cpt(pos);
+                while (cpt2 == '\r' || cpt2 == '\n' || cpt2 == '/') {
+                    cpt2 = _get_cpt(++pos);
+                }
+                _add_token(pos);
+                continue;
+            }
+
+            // Branches 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (flags.is_whitespace) {
+                size_t ws_end = pos;
+                size_t last_nl = offset_end;
+                while (ws_end < offset_end && _get_flags(ws_end).is_whitespace) {
+                    const uint32_t c = cpts[ws_end];
+                    if (c == '\r' || c == '\n') last_nl = ws_end;
+                    ws_end++;
+                }
+                if (last_nl < offset_end) {
+                    pos = last_nl + 1;
+                } else if (ws_end == offset_end || ws_end - pos == 1) {
+                    pos = ws_end;
+                } else {
+                    pos = ws_end - 1;
+                }
+                _add_token(pos);
+                continue;
+            }
+
+            _add_token(++pos);
+        }
+
+        if (_prev_end < offset_end) {
+            _add_token(offset_end);
+        }
+    }
+
+    return bpe_offsets;
+}
+
 // regex: \p{N}{1,3}
 // Isolated split: gaps and 1-3 digit matches are emitted separately (same as std::regex_iterator).
 static std::vector<size_t> unicode_regex_split_custom_digits_1_3(const std::string & text, const std::vector<size_t> & offsets) {
@@ -1370,6 +1515,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // Splits digits into groups of 3 from the right (e.g., 1234567 -> 1, 234, 567)
         // TODO: Revisit this regex, in case there are any subtle tokenization differences with the original regex.
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
+    } else if (regex_expr.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") != std::string::npos &&
+               regex_expr.find("[\\r\\n/]*") != std::string::npos) {
+        bpe_offsets = unicode_regex_split_custom_tekken_v15(text, offsets);
     } else if (regex_expr == "\\p{N}{1,3}") {
         bpe_offsets = unicode_regex_split_custom_digits_1_3(text, offsets);
     } else if (regex_expr == "\x5B\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF\x5D+") {

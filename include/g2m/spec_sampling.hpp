@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -31,10 +34,11 @@ struct DraftSparseDist {
     }
 };
 
-// Shared sort + top_k + top_p truncation over an unnormalized candidate list `{exp((logit-max)/T), token_id}`.
+// Shared sort + top_k + min_p + top_p truncation over an unnormalized candidate list `{exp((logit-max)/T), token_id}`.
 inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, double sum,
                                  int top_k, float top_p,
-                                 double& out_sum, size_t& out_keep) {
+                                 double& out_sum, size_t& out_keep,
+                                 float min_p = 0.0f) {
     if (probs.empty() || sum <= 0.0) {
         out_sum = 0.0;
         out_keep = 0;
@@ -54,6 +58,18 @@ inline void finish_filtered_dist(std::vector<std::pair<float, int32_t>>& probs, 
         keep = size_t(top_k);
         sum = 0.0;
         for (size_t i = 0; i < keep; ++i) sum += probs[i].first;
+    }
+    if (min_p > 0.0f && sum > 0.0 && keep > 1) {
+        const double min_thr = double(min_p) * double(probs[0].first);
+        size_t new_keep = 1;
+        double new_sum = double(probs[0].first);
+        for (size_t i = 1; i < keep; ++i) {
+            if (double(probs[i].first) < min_thr) break;
+            new_sum += double(probs[i].first);
+            new_keep = i + 1;
+        }
+        keep = new_keep;
+        sum = new_sum;
     }
     if (top_p > 0.0f && top_p < 1.0f && sum > 0.0 && keep > 1) {
         double cum = 0.0;
@@ -515,6 +531,243 @@ inline int leviathan_verify_tree_node_eq11(const std::vector<std::pair<float, in
     }
     out_tok = picked;
     return -1;
+}
+
+// Wave P5.4: Build filtered target probability distribution directly from raw F32 logits.
+// Mirrors server sampling semantics (cut = max - 20*T, exp((v - max)/T), top_k, min_p, top_p).
+inline void build_filtered_dist_from_logits(const float* logits, size_t n,
+                                            float temperature, int top_k, float top_p,
+                                            std::vector<std::pair<float, int32_t>>& probs,
+                                            double& out_sum, size_t& out_keep,
+                                            float min_p = 0.0f) {
+    probs.clear();
+    out_sum = 0.0;
+    out_keep = 0;
+    if (!logits || n == 0) return;
+
+    float mx = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v > mx && v < std::numeric_limits<float>::infinity()) mx = v;
+    }
+    if (!std::isfinite(mx)) return;
+
+    if (temperature <= 1e-4f) {
+        int32_t best = 0;
+        float bv = logits[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (logits[i] > bv) { bv = logits[i]; best = int32_t(i); }
+        }
+        probs.emplace_back(1.0f, best);
+        out_sum = 1.0;
+        out_keep = 1;
+        return;
+    }
+
+    const float inv_t = 1.0f / temperature;
+    const float cut = mx - 12.0f * temperature;
+    probs.reserve(std::min<size_t>(n, 2048u));
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v >= cut && v < std::numeric_limits<float>::infinity()) {
+            probs.emplace_back(v, int32_t(i));
+        }
+    }
+    auto raw_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    const size_t pre_cap = (top_k > 0) ? size_t(top_k) : 2048u;
+    if (probs.size() > pre_cap) {
+        std::nth_element(probs.begin(), probs.begin() + ptrdiff_t(pre_cap), probs.end(), raw_cmp);
+        probs.resize(pre_cap);
+    }
+    double sum = 0.0;
+    size_t out_n = 0;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const float p = std::exp((probs[i].first - mx) * inv_t);
+        if (p > 0.0f) {
+            probs[out_n++] = {p, probs[i].second};
+            sum += double(p);
+        }
+    }
+    probs.resize(out_n);
+    finish_filtered_dist(probs, sum, top_k, top_p, out_sum, out_keep, min_p);
+}
+
+// Wave M5-P0.2: Exact sampled top-K certificate produced by the on-device lm_head sampling
+// stage. `val[0..n_cands-1]` / `idx[0..n_cands-1]` hold the exact raw logits and token ids of
+// every token whose logit clears the per-row threshold, while `max_bound` is a proven upper
+// bound on the logit of every token NOT present in the candidate list (ties at `max_bound`
+// are excluded by construction, so every retained candidate is strictly greater).
+struct M5TopKCert {
+    static constexpr uint32_t kMaxCands = 2048u;
+    uint32_t n_cands = 0u;
+    float max_bound = -std::numeric_limits<float>::infinity();
+    float max_logit = -std::numeric_limits<float>::infinity();
+    float row_xsc = 1.0f;
+    std::array<float, kMaxCands> val{};
+    std::array<int32_t, kMaxCands> idx{};
+};
+
+// Unconditionally exact greedy argmax (smallest-index tie-break) from certificate candidates.
+inline int32_t argmax_from_cert(const M5TopKCert& cert) {
+    if (cert.n_cands == 0u) return 0;
+    float best_v = cert.val[0];
+    int32_t best_i = cert.idx[0];
+    for (uint32_t i = 1u; i < cert.n_cands; ++i) {
+        const float v = cert.val[i];
+        const int32_t id = cert.idx[i];
+        if (v > best_v || (v == best_v && id < best_i)) {
+            best_v = v;
+            best_i = id;
+        }
+    }
+    return best_i;
+}
+
+// Build exact filtered target distribution from M5TopKCert, matching
+// build_filtered_dist_from_logits semantics bit-for-bit (cut = mx - 12.0f * T,
+// pre_cap = top_k > 0 ? top_k : 2048, finish_filtered_dist).
+// Returns true iff the certificate mathematically guarantees exactness; returns false when the
+// caller must fall back to full HBM logits.
+inline bool build_filtered_dist_from_cert(const M5TopKCert& cert,
+                                          size_t vocab_size,
+                                          float temperature,
+                                          int top_k,
+                                          float top_p,
+                                          std::vector<std::pair<float, int32_t>>& probs,
+                                          double& out_sum,
+                                          size_t& out_keep,
+                                          float min_p = 0.0f) {
+    probs.clear();
+    out_sum = 0.0;
+    out_keep = 0;
+    if (temperature <= 1e-4f) {
+        if (cert.n_cands == 0u) return false;
+        probs.emplace_back(1.0f, argmax_from_cert(cert));
+        out_sum = 1.0;
+        out_keep = 1;
+        return true;
+    }
+
+    // Keep only candidates strictly above `max_bound`: every other token is <= max_bound, so
+    // equal ties at the bound are dropped and each retained candidate is strictly greater.
+    std::vector<std::pair<float, int32_t>> items;
+    const uint32_t n_cands = std::min(cert.n_cands, M5TopKCert::kMaxCands);
+    items.reserve(size_t(n_cands));
+    for (uint32_t i = 0u; i < n_cands; ++i) {
+        const float v = cert.val[i];
+        if (std::isfinite(v) && v > cert.max_bound) items.emplace_back(v, cert.idx[i]);
+    }
+    if (items.empty()) return false;
+    std::sort(items.begin(), items.end(),
+              [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+                  return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+              });
+    const float mx = items[0].first;
+    const float cut = mx - 12.0f * temperature;
+    const size_t pre_cap = (top_k > 0) ? size_t(top_k) : 2048u;
+
+    // Exactness: either enough strictly-greater candidates were captured to fully determine
+    // the top-K set (every dropped token is <= max_bound < every captured candidate), or
+    // everything not captured is provably below `cut` and would be filtered out anyway.
+    if (top_k > 0) {
+        if (items.size() < std::min<size_t>(size_t(top_k), vocab_size) && !(cert.max_bound < cut)) {
+            return false;
+        }
+    } else {
+        if (items.size() < 2048u && !(cert.max_bound < cut)) return false;
+    }
+
+    probs.reserve(std::min(items.size(), pre_cap));
+    const float inv_t = 1.0f / temperature;
+    double sum = 0.0;
+    for (size_t i = 0; i < items.size() && i < pre_cap; ++i) {
+        if (items[i].first < cut) break;
+        const float p = std::exp((items[i].first - mx) * inv_t);
+        if (p > 0.0f) {
+            probs.emplace_back(p, items[i].second);
+            sum += double(p);
+        }
+    }
+    finish_filtered_dist(probs, sum, top_k, top_p, out_sum, out_keep, min_p);
+    return true;
+}
+
+// Wave P5.4: Exact categorical draw from filtered distribution probs[0..keep-1] with total weight `sum`.
+inline int32_t sample_filtered_dist(const std::vector<std::pair<float, int32_t>>& probs,
+                                    double sum, size_t keep, std::mt19937_64& rng) {
+    if (keep == 0 || sum <= 0.0) return probs.empty() ? 0 : probs[0].second;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    double target = u01(rng) * sum;
+    int32_t picked = probs[0].second;
+    for (size_t i = 0; i < keep; ++i) {
+        picked = probs[i].second;
+        target -= double(probs[i].first);
+        if (target <= 0.0) break;
+    }
+    return picked;
+}
+
+// Wave P5.4: Exact lossless Leviathan verification across a linear draft chain of length `k_drafts`.
+// `target_logits` must have length `k_drafts + 1` (row j verifies draft_toks[j]; row k_drafts draws bonus token).
+// If `q_dists == nullptr`, treats each draft as a deterministic Dirac proposal (e.g. argmax MTP-3).
+// Appends 1..(k_drafts + 1) tokens to `out_tokens` and returns the number of emitted tokens.
+inline uint32_t leviathan_verify_linear_chain(const float* const* target_logits,
+                                              size_t vocab_size,
+                                              const int32_t* draft_toks,
+                                              size_t k_drafts,
+                                              const DraftSparseDist* q_dists,
+                                              float temperature,
+                                              int top_k,
+                                              float top_p,
+                                              std::mt19937_64& rng,
+                                              std::vector<int32_t>& out_tokens,
+                                              float min_p = 0.0f) {
+    out_tokens.clear();
+    out_tokens.reserve(k_drafts + 1u);
+    std::vector<std::pair<float, int32_t>> probs;
+
+    if (temperature <= 1e-4f) {
+        auto argmax_row = [vocab_size](const float* row) -> int32_t {
+            int32_t best = 0;
+            float bv = row[0];
+            for (size_t i = 1; i < vocab_size; ++i) {
+                if (row[i] > bv) { bv = row[i]; best = int32_t(i); }
+            }
+            return best;
+        };
+        for (size_t j = 0; j < k_drafts; ++j) {
+            const int32_t tgt = argmax_row(target_logits[j]);
+            out_tokens.push_back(tgt);
+            if (draft_toks[j] != tgt) return uint32_t(j + 1u);
+        }
+        out_tokens.push_back(argmax_row(target_logits[k_drafts]));
+        return uint32_t(k_drafts + 1u);
+    }
+
+    for (size_t j = 0; j < k_drafts; ++j) {
+        double sum = 0.0;
+        size_t keep = 0;
+        build_filtered_dist_from_logits(target_logits[j], vocab_size, temperature, top_k, top_p,
+                                        probs, sum, keep, min_p);
+        if (keep == 0 || sum <= 0.0) {
+            out_tokens.push_back(draft_toks[j]);
+            return uint32_t(j + 1u);
+        }
+        int32_t picked = probs[0].second;
+        const bool acc = leviathan_verify_step(probs, sum, keep, draft_toks[j],
+                                               q_dists ? &q_dists[j] : nullptr, rng, picked);
+        out_tokens.push_back(picked);
+        if (!acc) return uint32_t(j + 1u);
+    }
+
+    double sum = 0.0;
+    size_t keep = 0;
+    build_filtered_dist_from_logits(target_logits[k_drafts], vocab_size, temperature, top_k, top_p,
+                                    probs, sum, keep, min_p);
+    out_tokens.push_back(sample_filtered_dist(probs, sum, keep, rng));
+    return uint32_t(k_drafts + 1u);
 }
 
 }  // namespace g2m

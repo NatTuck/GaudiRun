@@ -20,9 +20,9 @@ const char* kind_name(uint16_t k) {
     switch (static_cast<FlightKind>(k)) {
         case FlightKind::PrefillChunk: return "prefill_chunk";
         case FlightKind::DecodeC1:     return "decode_c1";
-        case FlightKind::DSparkC1:     return "dspark_c1";
+        case FlightKind::SpecDecodeC1: return "spec_c1";
         case FlightKind::DecodeDp:     return "decode_dp";
-        case FlightKind::DSparkDp:     return "dspark_dp";
+        case FlightKind::SpecDecodeDp: return "spec_dp";
         case FlightKind::ErrorEvent:   return "error";
         default:                       return "unknown";
     }

@@ -187,6 +187,37 @@ void Dsv41Engine::ensure_prefix_stage_bufs(bool double_buf) {
     }
 }
 
+void Dsv41Engine::ensure_prefix_devva_stage_bufs() {
+    if (prefix_devva_init_tried_) return;
+    prefix_devva_init_tried_ = true;
+    constexpr uint64_t kStageBytes = 16ull << 20;
+    try {
+        auto pool = std::make_unique<PrefixDevVaSlabPool>();
+        PrefixDevVaSlabPool::Config cfg;
+        cfg.block_bytes = kStageBytes;
+        cfg.ram_budget_bytes = 2ull * kStageBytes;
+        cfg.max_slots_per_slab = 1u;
+        cfg.map_host_pcie = [this](void* ptr, size_t n) { return rt_.map_host_pcie(ptr, n); };
+        cfg.unmap_host_pcie = [this](uint64_t va) { rt_.unmap_host_pcie(va); };
+        pool->init(cfg);
+        auto s0 = pool->acquire_fixed_slab(kStageBytes);
+        auto s1 = pool->acquire_fixed_slab(kStageBytes);
+        if (s0.dev_va == 0ull || s1.dev_va == 0ull) {
+            pool->release_all();
+            return;
+        }
+        prefix_devva_ptr_[0] = s0.host_ptr;
+        prefix_devva_va_[0] = s0.dev_va;
+        prefix_devva_ptr_[1] = s1.host_ptr;
+        prefix_devva_va_[1] = s1.dev_va;
+        prefix_devva_pool_ = std::move(pool);
+    } catch (...) {
+        prefix_devva_ptr_[0] = prefix_devva_ptr_[1] = nullptr;
+        prefix_devva_va_[0] = prefix_devva_va_[1] = 0ull;
+        prefix_devva_pool_.reset();
+    }
+}
+
 namespace {
 
 void hash_file_sample_into(const std::string& path, uint64_t& a, uint64_t& b) noexcept {
@@ -378,6 +409,7 @@ void Dsv41Engine::snapshot_kv_prefix(int slot, int prefix_len, int replay_min_po
     constexpr uint64_t kStageBytes = 16ull << 20;
     const bool use_pinner = true;
     ensure_prefix_stage_bufs(use_pinner);
+    ensure_prefix_devva_stage_bufs();
 
     const uint64_t arena_base = kv_.arena->address();
     const int n_win_layers = full_40l ? Dsv41KvCache::kNumLayers : 21;
@@ -1005,7 +1037,8 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
                                    const uint8_t* ckpt_src, size_t ckpt_bytes,
                                    const int32_t* prefix_tokens,
                                    bool zero_copy_views,
-                                   bool allow_sharded_ag) {
+                                   bool allow_sharded_ag,
+                                   const uint64_t* block_dev_vas) {
     drain_c1_commit();
     drain_pf_lookahead();
     if (slot == 0) c1_deferred_ingest_pending_ = false;
@@ -1054,6 +1087,31 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
                                      std::to_string(slot) + ", prefix_len=" + std::to_string(prefix_len) + ")");
         }
     }
+    const int shard_blocks =
+        (allow_sharded_ag && comm_ != nullptr && cfg_.world_size > 1 && !host_kv_.enabled() && !kv_.paged_idx)
+            ? (num_blocks / cfg_.world_size)
+            : 0;
+    const bool use_sharded_ag = (shard_blocks >= 4);
+    const int aligned_blocks = use_sharded_ag ? (shard_blocks * cfg_.world_size) : 0;
+
+    std::exception_ptr pre_ag_ex;
+    bool pre_ag_ok = true;
+    const uint64_t arena_base = kv_.arena->address();
+    struct TensorSpec {
+        const DeviceBuffer* dev_buf;
+        uint64_t hbm_base_off;
+        uint64_t slot_bytes;
+        uint64_t row_bytes;
+        int ratio;
+        uint64_t blk_sub_off;
+        uint64_t tail_sub_off;
+        int paged_src;
+        bool paged_sc;
+    };
+    std::vector<TensorSpec> specs;
+    specs.reserve(16);
+
+    try {
     constexpr uint64_t kStageBytes = 16ull << 20;
     const bool use_pinner = true;
     ensure_prefix_stage_bufs(use_pinner);
@@ -1067,7 +1125,6 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
         throw std::runtime_error("dsv41: restore_kv_radix invalid arguments/size");
     }
 
-    const uint64_t arena_base = kv_.arena->address();
     const int n_win_layers = full_40l ? Dsv41KvCache::kNumLayers : 21;
     const int n_win_act = use_prefix_compact_swa_ ? std::min(PrefixKvLayout::kSwaActRows, prefix_len) : 0;
     const uint64_t win_b = kv_.win_slot_bytes();
@@ -1219,19 +1276,6 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
     }
 
     // 3. Tensor-coalesced 16 MiB double-buffered H2D across all blocks [0..num_blocks) + tail!
-    struct TensorSpec {
-        const DeviceBuffer* dev_buf;
-        uint64_t hbm_base_off;
-        uint64_t slot_bytes;
-        uint64_t row_bytes;
-        int ratio;
-        uint64_t blk_sub_off;
-        uint64_t tail_sub_off;
-        int paged_src;
-        bool paged_sc;
-    };
-    std::vector<TensorSpec> specs;
-    specs.reserve(16);
     for (int s = 0; s < 4; ++s) {
         const int ratio = (s < 3) ? 2 : 1;
         if (!host_kv_.enabled()) {
@@ -1295,13 +1339,22 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
         }
     };
 
-    // 4-Way Sharded H2D + HCCL AllGather over Gaudi2's RoCE fabric (4x less host PCIe + 4x less host RAM traffic!):
-    const int shard_blocks =
-        (allow_sharded_ag && comm_ != nullptr && cfg_.world_size > 1 && !host_kv_.enabled() && !kv_.paged_idx)
-            ? (num_blocks / cfg_.world_size)
-            : 0;
-    const bool use_sharded_ag = (shard_blocks >= 4);
-    const int aligned_blocks = use_sharded_ag ? (shard_blocks * cfg_.world_size) : 0;
+    // Wave V2.3: Check if every block has a live PCIe DevVA (Path 1: zero CPU memcpy!).
+    bool all_blocks_have_devva = (block_dev_vas != nullptr && num_blocks > 0 && !use_sharded_ag);
+    if (all_blocks_have_devva) {
+        for (int b = 0; b < num_blocks; ++b) {
+            if (block_dev_vas[b] == 0ull) {
+                all_blocks_have_devva = false;
+                break;
+            }
+        }
+    }
+    // Path 2: Direct-SCAL DevVA THP slab staging (bypasses synMemCopyAsync; sync via wait_fence_own).
+    const bool use_devva_stage = (!use_sharded_ag && !all_blocks_have_devva && prefix_devva_va_[0] != 0ull);
+    std::vector<DirectRuntime::PdmaDevVaXfer> devva_block_xfers;
+    std::vector<DirectRuntime::PdmaDevVaXfer> devva_stage_xfers;
+    if (all_blocks_have_devva) devva_block_xfers.reserve(size_t(num_blocks) * specs.size());
+    if (use_devva_stage) devva_stage_xfers.reserve(32u);
 
     auto copy_blocks_into_stage = [&](uint8_t* dst_st, int b0, int take, uint64_t sub_off, uint64_t blk_bytes) {
         if (take >= 16 && uint64_t(take) * blk_bytes >= (1ull << 20)) {
@@ -1322,17 +1375,55 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
         }
     };
 
+    auto flush_devva_stage = [&]() {
+        if (devva_stage_xfers.empty()) return;
+        rt_.pdma_h2d_devva_scatter_sync(devva_stage_xfers);
+        devva_stage_xfers.clear();
+        st_used = 0;
+    };
+
     for (const auto& sp : specs) {
         const uint64_t blk_rows = uint64_t(PrefixKvLayout::kBlockTokens / sp.ratio);
         const uint64_t blk_bytes = blk_rows * sp.row_bytes;  // always multiple of 512 B!
         const int blks_per_pg = KvGeometry::kPageRows / int(blk_rows);
         bool tail_done = false;
         auto upload_block_range = [&](int b_start, int b_end, bool allow_tail_coalesce) {
+            if (all_blocks_have_devva) {
+                for (int b = b_start; b < b_end; ++b) {
+                    uint64_t hbm_off = 0ull;
+                    if (sp.paged_src >= 0) {
+                        const int pg = b / blks_per_pg;
+                        const int in_pg_blk = b % blks_per_pg;
+                        if (pg < KvGeometry::kMaxPages && shared_attached[size_t(sp.paged_src)][size_t(pg)] != 0u) {
+                            continue;
+                        }
+                        const int phys = kv_.idx_pool.phys_frame(sp.paged_src, slot, pg);
+                        if (phys < 0) {
+                            throw std::runtime_error("dsv41: restore_kv_radix paged frame unmapped");
+                        }
+                        const uint64_t foff = sp.paged_sc ? kv_.idx_pool.frame_sc_off(phys)
+                                                          : kv_.idx_pool.frame_data_off(phys);
+                        hbm_off = foff + uint64_t(in_pg_blk) * blk_bytes;
+                    } else {
+                        hbm_off = sp.hbm_base_off + uint64_t(b) * blk_bytes;
+                    }
+                    devva_block_xfers.push_back(DirectRuntime::PdmaDevVaXfer{
+                        block_dev_vas[b] + sp.blk_sub_off,
+                        sp.dev_buf->address() + hbm_off,
+                        uint32_t(blk_bytes),
+                    });
+                }
+                return;
+            }
             int b = b_start;
             while (b < b_end) {
-                if (st_used + blk_bytes > kStageBytes) submit_up_batch();
-                ensure_cur_ready();
-                uint8_t* st_ptr = prefix_stage_buf_[cur]->as<uint8_t>();
+                if (st_used + blk_bytes > kStageBytes) {
+                    if (use_devva_stage) flush_devva_stage();
+                    else submit_up_batch();
+                }
+                if (!use_devva_stage) ensure_cur_ready();
+                uint8_t* st_ptr = use_devva_stage ? prefix_devva_ptr_[0] : prefix_stage_buf_[cur]->as<uint8_t>();
+                const uint64_t st_va = use_devva_stage ? prefix_devva_va_[0] : 0ull;
                 const int max_b = int((kStageBytes - st_used) / blk_bytes);
                 int take = std::min(b_end - b, std::max(1, max_b));
                 uint64_t hbm_off = 0ull;
@@ -1381,13 +1472,23 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
                         std::memcpy(st_ptr + st_used, tail_src + sp.tail_sub_off, exact_t);
                         if (dma_t > exact_t) std::memset(st_ptr + st_used + exact_t, 0, dma_t - exact_t);
                         st_used = align256_u(st_used + dma_t);
-                        pending_ops.push_back({sp.dev_buf, start_st, hbm_off, chunk_b + dma_t});
+                        if (use_devva_stage) {
+                            devva_stage_xfers.push_back(DirectRuntime::PdmaDevVaXfer{
+                                st_va + start_st, sp.dev_buf->address() + hbm_off, uint32_t(chunk_b + dma_t)});
+                        } else {
+                            pending_ops.push_back({sp.dev_buf, start_st, hbm_off, chunk_b + dma_t});
+                        }
                         tail_done = true;
                         b += take;
                         continue;
                     }
                 }
-                pending_ops.push_back({sp.dev_buf, start_st, hbm_off, chunk_b});
+                if (use_devva_stage) {
+                    devva_stage_xfers.push_back(DirectRuntime::PdmaDevVaXfer{
+                        st_va + start_st, sp.dev_buf->address() + hbm_off, uint32_t(chunk_b)});
+                } else {
+                    pending_ops.push_back({sp.dev_buf, start_st, hbm_off, chunk_b});
+                }
                 b += take;
             }
         };
@@ -1427,15 +1528,29 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
                 hbm_off = sp.hbm_base_off + rel_t;
                 dma_t = std::min(sp.slot_bytes - rel_t, align256_u(exact_t));
             }
-            if (st_used + dma_t > kStageBytes) submit_up_batch();
-            ensure_cur_ready();
-            uint8_t* st_ptr = prefix_stage_buf_[cur]->as<uint8_t>();
+            if (st_used + dma_t > kStageBytes) {
+                if (use_devva_stage) flush_devva_stage();
+                else submit_up_batch();
+            }
+            if (!use_devva_stage) ensure_cur_ready();
+            uint8_t* st_ptr = use_devva_stage ? prefix_devva_ptr_[0] : prefix_stage_buf_[cur]->as<uint8_t>();
             const uint64_t start_st = st_used;
             std::memcpy(st_ptr + start_st, tail_src + sp.tail_sub_off, exact_t);
             if (dma_t > exact_t) std::memset(st_ptr + start_st + exact_t, 0, dma_t - exact_t);
             st_used = align256_u(start_st + dma_t);
-            pending_ops.push_back({sp.dev_buf, start_st, hbm_off, dma_t});
+            if (use_devva_stage) {
+                devva_stage_xfers.push_back(DirectRuntime::PdmaDevVaXfer{
+                    prefix_devva_va_[0] + start_st, sp.dev_buf->address() + hbm_off, uint32_t(dma_t)});
+            } else {
+                pending_ops.push_back({sp.dev_buf, start_st, hbm_off, dma_t});
+            }
         }
+    }
+    if (all_blocks_have_devva && !devva_block_xfers.empty()) {
+        rt_.pdma_h2d_devva_scatter_sync(devva_block_xfers);
+    }
+    if (use_devva_stage) {
+        flush_devva_stage();
     }
     submit_up_batch();
 
@@ -1467,8 +1582,21 @@ void Dsv41Engine::restore_kv_radix(int slot, int prefix_len, bool full_40l,
     }
 
     if (use_sharded_ag) {
-        // Ensure local HBM shards are visible before HCCL AllGather replicates them at 60+ GiB/s over RoCE!
+        // Ensure local HBM shards are visible before cross-rank pre-collective consensus.
         syn_st_.synchronize();
+    }
+    } catch (...) {
+        if (!use_sharded_ag) throw;
+        pre_ag_ok = false;
+        pre_ag_ex = std::current_exception();
+    }
+
+    if (use_sharded_ag) {
+        // Cross-rank consensus BEFORE entering HCCL AllGather so a single-rank error can never deadlock peers!
+        if (!all_ranks_agree_and(pre_ag_ok)) {
+            if (pre_ag_ex) std::rethrow_exception(pre_ag_ex);
+            throw std::runtime_error("dsv41: restore_kv_radix aborted before sharded all_gather due to peer error");
+        }
         for (const auto& sp : specs) {
             const uint64_t blk_rows = uint64_t(PrefixKvLayout::kBlockTokens / sp.ratio);
             const uint64_t shard_bytes = uint64_t(shard_blocks) * blk_rows * sp.row_bytes;

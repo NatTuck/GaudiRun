@@ -35,10 +35,22 @@ python3 tools/check_oss_hygiene.py
 python3 tools/test_mtp_varlen.py
 ```
 
+## README Authoring Standards
+
+All updates to `README.md` and `README.zh-CN.md` (including new model backends and major releases) MUST follow these seven principles:
+
+1. **Multi-Model Positioning First**: Headline, badges, opening summary, and overview explicitly reflect the multi-model engine; every supported model follows the same narrative template.
+2. **Lead with Core Differentiators**: Foreground the engine's headline strengths (cold prefill throughput, multi-tier prefix cache reuse, multi-card scaling, and HBM efficiency) above the fold.
+3. **Charts-First, Table-Light**: Keep the reading flow `Hero & compact overview → Benchmark SVGs → Quick Start → Architecture ideas → Changelog`. Prefer dual-theme (`-light.svg` / `-dark.svg`) charts highlighting the **best operating points per card count** over dense benchmark tables; keep raw full matrices in `docs/` empirical reports.
+4. **Card-Count-Indexed Launch Guides**: Every model in Quick Start states minimal prep plus optimal flags grouped by card count (`1c / 2c / 4c / 8c`) and ready-to-run Docker Compose commands with zero obsolete flags or mounts.
+5. **Idea-Driven & Symbol-Clean Prose**: Keep secondary sections (advanced features, architecture, release notes) concise and scannable as short high-level ideas and bullets. Omit internal C++ function, struct, or macro identifiers from READMEs; link to `docs/` for deep dives and full CLI references.
+6. **Impact-Ranked Changelog, Hotfixes Last**: Place release notes near the end (never displacing benchmark charts), ordered by user and architectural impact, followed by a compact trailing `Notable Hotfixes` subsection.
+7. **Empirical Integrity & Bilingual Parity**: Report only real-silicon measurements with explicit workload/suite qualifiers, never claim unpublished artifacts (e.g., unpushed container registries), and keep `README.md` and `README.zh-CN.md` 100% aligned in structure, charts, flags, and numbers.
+
 ## Pull Request Checklist
 
 - [ ] Compiles cleanly under GCC 13+ with `-Wall -Wextra` (zero new warnings).
 - [ ] All L0 tests and static/ABI/spill/hygiene gates pass (`0` failures).
 - [ ] Silicon verification run on Gaudi2 hardware for any runtime, kernel, or scheduler change (with exact command, workload, and `G2M_PREFIX_CACHE_MB=0` conditions reported).
 - [ ] No hardcoded personal paths, private LAN IPs, or secrets introduced.
-- [ ] Documentation (`docs/architecture.md`, `README.md`, `README.zh-CN.md`) updated if public flags or architecture changed.
+- [ ] Documentation (`docs/architecture.md`, `README.md`, `README.zh-CN.md`) updated following `README Authoring Standards` if public flags, models, or architecture changed.

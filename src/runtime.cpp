@@ -71,11 +71,19 @@ namespace detail {
 struct DeviceState {
     synDeviceId id = 0;
     uint32_t module_id = 0;
-    explicit DeviceState(int req_module_id) {
+    explicit DeviceState(int req_module_id, bool init_hccl) {
         std::lock_guard lock(lifecycle_mutex);
         if (acquired) throw std::logic_error("g2m: one Device per process; copy the existing Device");
         default_kernel_path();
+        if (!init_hccl) {
+            ::setenv("ENABLE_EXPERIMENTAL_FLAGS", "true", 1);
+            ::setenv("INIT_HCCL_ON_ACQUIRE", "false", 1);
+        }
         check(synInitialize(), "synInitialize");
+        if (!init_hccl) {
+            check(synConfigurationSet("INIT_HCCL_ON_ACQUIRE", "false"),
+                  "synConfigurationSet(INIT_HCCL_ON_ACQUIRE=false)");
+        }
         try {
             if (req_module_id >= 0) {
                 check(synDeviceAcquireByModuleId(&id, static_cast<synModuleId>(req_module_id)),
@@ -101,7 +109,8 @@ struct DeviceState {
 };
 }  // namespace detail
 
-Device::Device(int module_id) : state_(std::make_shared<detail::DeviceState>(module_id)) {}
+Device::Device(int module_id, bool init_hccl)
+    : state_(std::make_shared<detail::DeviceState>(module_id, init_hccl)) {}
 synDeviceId Device::id() const { return state_->id; }
 
 DeviceInfo Device::info() const {

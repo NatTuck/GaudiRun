@@ -14,6 +14,7 @@
 #include "g2m/shm_coord.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -66,6 +67,7 @@ struct BenchConfig {
     int warmup = 5;
     bool run_tier1 = true;
     bool run_tier2 = true;
+    CommOptions comm_opts{};
 };
 
 int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, const std::string& shm_name) {
@@ -75,7 +77,7 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
     }
 
     ShmCoord coord(shm_name, world_size, /*owner=*/false);
-    Device dev(module_id);
+    Device dev(module_id, cfg.comm_opts.backend != CommBackendKind::Native);
     const auto info = dev.info();
     if (rank == 0) {
         std::printf("=== g2m Phase 1 Multi-Card Direct+HCCL Benchmark ===\n");
@@ -96,7 +98,7 @@ int run_worker(const BenchConfig& cfg, int rank, int world_size, int module_id, 
     }
 
     // 3. Initialize EpCommunicator (HCCL over scale-up RoCE + Tier-2 LongSO hooks).
-    EpCommunicator comm(dev, coord, rank, world_size, /*requested_tier=*/2);
+    EpCommunicator comm(dev, coord, rank, world_size, /*requested_tier=*/2, /*group_id=*/-1, cfg.comm_opts);
     coord.barrier();
     std::printf("[rank %d | mod %d] DirectRuntime OK (SM3 out_long_so=%u) | EpComm OK (tier=%d, hw_chain=%d)\n",
                 rank, module_id, rt.hcl_out_long_so(), comm.tier(), comm.hw_chain_supported() ? 1 : 0);
@@ -920,8 +922,20 @@ int main(int argc, char** argv) {
             const std::string t = argv[++i];
             cfg.run_tier1 = (t == "1" || t == "both");
             cfg.run_tier2 = (t == "2" || t == "both");
+        } else if (a == "--comm-backend") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "FATAL: --comm-backend requires hcl or native\n");
+                return 2;
+            }
+            std::string v = argv[++i];
+            for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (v != "hcl" && v != "native") {
+                std::fprintf(stderr, "FATAL: invalid --comm-backend '%s' (expected hcl|native)\n", v.c_str());
+                return 2;
+            }
+            cfg.comm_opts.backend = (v == "native") ? CommBackendKind::Native : CommBackendKind::Hcl;
         } else if (a == "-h" || a == "--help") {
-            std::printf("Usage: %s [--modules 6,7,4,5] [--tier 1|2|both] [--mme-desc DIR] [--layers 40] [--iters 15]\n",
+            std::printf("Usage: %s [--modules 6,7,4,5] [--tier 1|2|both] [--mme-desc DIR] [--layers 40] [--iters 15] [--comm-backend hcl|native]\n",
                         argv[0]);
             return 0;
         }

@@ -300,9 +300,15 @@ bool parse_residency_mode(const std::string& s, ResidencyMode& out) noexcept {
 // ---------------------------------------------------------------------------
 
 uint64_t HostTableResidency::query_available_ram_bytes() noexcept {
+    return query_available_ram_bytes_from_paths(
+        "/proc/meminfo", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current");
+}
+
+uint64_t HostTableResidency::query_available_ram_bytes_from_paths(
+    const char* meminfo_path, const char* cg_max_path, const char* cg_cur_path) noexcept {
     uint64_t mem_avail = 0;
-    {
-        FILE* f = std::fopen("/proc/meminfo", "r");
+    if (meminfo_path != nullptr) {
+        FILE* f = std::fopen(meminfo_path, "r");
         if (f != nullptr) {
             char line[256];
             while (std::fgets(line, sizeof(line), f) != nullptr) {
@@ -318,22 +324,26 @@ uint64_t HostTableResidency::query_available_ram_bytes() noexcept {
         }
     }
 
+    bool has_cg_limit = false;
     uint64_t cg_avail = 0;
-    {
-        FILE* f = std::fopen("/sys/fs/cgroup/memory.max", "r");
+    if (cg_max_path != nullptr) {
+        FILE* f = std::fopen(cg_max_path, "r");
         if (f != nullptr) {
             char buf[64] = {0};
             if (std::fgets(buf, sizeof(buf), f) != nullptr && std::strncmp(buf, "max", 3) != 0) {
                 unsigned long long lim = 0;
                 if (std::sscanf(buf, "%llu", &lim) == 1 && lim > 0) {
+                    has_cg_limit = true;
                     unsigned long long cur = 0;
-                    FILE* g = std::fopen("/sys/fs/cgroup/memory.current", "r");
-                    if (g != nullptr) {
-                        char b2[64] = {0};
-                        if (std::fgets(b2, sizeof(b2), g) != nullptr) {
-                            (void)std::sscanf(b2, "%llu", &cur);
+                    if (cg_cur_path != nullptr) {
+                        FILE* g = std::fopen(cg_cur_path, "r");
+                        if (g != nullptr) {
+                            char b2[64] = {0};
+                            if (std::fgets(b2, sizeof(b2), g) != nullptr) {
+                                (void)std::sscanf(b2, "%llu", &cur);
+                            }
+                            std::fclose(g);
                         }
-                        std::fclose(g);
                     }
                     cg_avail = (lim > cur) ? uint64_t(lim - cur) : 0ull;
                 }
@@ -342,9 +352,10 @@ uint64_t HostTableResidency::query_available_ram_bytes() noexcept {
         }
     }
 
-    if (mem_avail == 0) return cg_avail;
-    if (cg_avail == 0) return mem_avail;
-    return std::min(mem_avail, cg_avail);
+    if (has_cg_limit) {
+        return (mem_avail == 0) ? cg_avail : std::min(mem_avail, cg_avail);
+    }
+    return mem_avail;
 }
 
 uint64_t HostTableResidency::audit_reused_locked_bytes(
@@ -406,6 +417,27 @@ std::string HostTableResidency::read_boot_id() {
     return out;
 }
 
+std::string HostTableResidency::parse_proc_stat_starttime(const std::string& stat_line) {
+    const size_t rp = stat_line.rfind(')');
+    if (rp == std::string::npos) return {};
+    const char* p = stat_line.c_str() + rp + 1;
+    int idx = 0;  // idx 0 == field 3 (state); field 22 (starttime) == idx 19
+    while (*p != '\0') {
+        while (*p == ' ') ++p;
+        if (*p == '\0') break;
+        const char* q = p;
+        while (*q != '\0' && *q != ' ') ++q;
+        if (idx == 0) {
+            const char state = *p;
+            if (state == 'Z' || state == 'X' || state == 'x') return {};
+        }
+        if (idx == 19) return std::string(p, static_cast<size_t>(q - p));
+        ++idx;
+        p = q;
+    }
+    return {};
+}
+
 std::string HostTableResidency::read_process_starttime(pid_t pid) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%ld/stat", static_cast<long>(pid));
@@ -415,21 +447,7 @@ std::string HostTableResidency::read_process_starttime(pid_t pid) {
     const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
     std::fclose(f);
     if (n == 0) return {};
-    buf[n] = '\0';
-    const char* rp = std::strrchr(buf, ')');
-    if (rp == nullptr) return {};
-    const char* p = rp + 1;
-    int idx = 0;  // idx 0 == field 3 (state); field 22 (starttime) == idx 19
-    while (*p != '\0') {
-        while (*p == ' ') ++p;
-        if (*p == '\0') break;
-        const char* q = p;
-        while (*q != '\0' && *q != ' ') ++q;
-        if (idx == 19) return std::string(p, static_cast<size_t>(q - p));
-        ++idx;
-        p = q;
-    }
-    return {};
+    return parse_proc_stat_starttime(std::string(buf, n));
 }
 
 // ---------------------------------------------------------------------------
@@ -441,9 +459,11 @@ HostTableResidency::~HostTableResidency() noexcept { stop(); }
 void HostTableResidency::release_mappings() noexcept {
     for (auto& m : extents_) {
         if (m.addr != nullptr) {
-            if (m.locked_prefix > 0) (void)::munlock(m.addr, static_cast<size_t>(m.map_len));
+            // Linux munmap() atomically drops any VM_LOCKED VMA in one kernel pass, so an explicit
+            // munlock() beforehand would only double the PTE walk on teardown.
             (void)::munmap(m.addr, static_cast<size_t>(m.map_len));
             m.addr = nullptr;
+            m.locked_prefix = 0;
         }
         if (m.fd >= 0) {
             (void)::close(m.fd);
@@ -467,6 +487,18 @@ void HostTableResidency::stop() noexcept {
     stats_.active_mode = ResidencyMode::kOff;
 }
 
+void HostTableResidency::start_watchdog() {
+    // cv_mu_ is held only while checking state and spawning the thread, never while joining it.
+    // stop() takes cv_mu_ to publish stop_ = true, releases it, and only then joins, so the two
+    // cannot deadlock: either start_watchdog() wins the lock (stop() then joins the freshly
+    // spawned watchdog, which exits immediately) or stop() wins it (stop_ is already true here
+    // and no thread is spawned).
+    std::lock_guard<std::mutex> lk(cv_mu_);
+    if (stop_.load() || active_mode_ == ResidencyMode::kOff || watchdog_.joinable()) return;
+    last_rewarm_.reset();
+    watchdog_ = std::thread(&HostTableResidency::watchdog_loop, this);
+}
+
 HostTableResidencyStats HostTableResidency::stats() const noexcept {
     std::lock_guard<std::mutex> lk(stats_mu_);
     return stats_;
@@ -487,6 +519,8 @@ double HostTableResidency::refresh_residency() const {
         uint64_t e_res = 0;
         uint64_t off = 0;
         while (off < pages) {
+            // Let stop() join the watchdog within a few ms even mid-scan of a multi-GiB table.
+            if (stop_.load(std::memory_order_relaxed)) return 0.0;
             const uint64_t n = std::min<uint64_t>(kMincoreChunkPages, pages - off);
             const char* base = static_cast<const char*>(m.addr) + off * ps;
             if (::mincore(const_cast<char*>(base), static_cast<size_t>(n * ps), vec.data()) == 0) {
@@ -688,6 +722,10 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
 
     const size_t ps = page_size();
     cfg_ = cfg;
+    {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.other_claim_bytes = cfg_.other_claim_bytes;
+    }
 
     // --- config normalization -------------------------------------------------
     cfg_.lock_region_bytes = static_cast<size_t>(round_down_pow2_multiple(cfg_.lock_region_bytes, ps));
@@ -704,6 +742,7 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
         {
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_ = HostTableResidencyStats{};
+            stats_.other_claim_bytes = cfg_.other_claim_bytes;
             stats_.active_mode = ResidencyMode::kOff;
         }
         return true;
@@ -750,6 +789,11 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
             (void)::close(fd);
             return fail("mmap failed for " + e.path + ": " + std::strerror(err));
         }
+        // Never let forked workers inherit these PTEs: the table is owned by the parent process
+        // only, so a fork must neither duplicate the page tables nor charge them to the children.
+#ifdef MADV_DONTFORK
+        (void)::madvise(addr, static_cast<size_t>(len), MADV_DONTFORK);
+#endif
         MappedExtent& m = extents_.emplace_back();
         m.fd = fd;
         m.addr = addr;
@@ -765,6 +809,7 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
         {
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_ = HostTableResidencyStats{};
+            stats_.other_claim_bytes = cfg_.other_claim_bytes;
             stats_.active_mode = ResidencyMode::kOff;
         }
         return true;
@@ -785,10 +830,36 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
     // --- mode resolution ------------------------------------------------------
     const uint64_t avail = (cfg_.override_available_bytes > 0) ? cfg_.override_available_bytes
                                                                : query_available_ram_bytes();
+    // Sibling subsystems (e.g., prefix cache, host KV) claim RAM that must stay untouched, so the
+    // mlock headroom budget is need_new + reserve_bytes + other_claim_bytes (saturating, no wrap).
+    const uint64_t reserved_total =
+        (cfg_.reserve_bytes > UINT64_MAX - cfg_.other_claim_bytes)
+            ? UINT64_MAX
+            : (cfg_.reserve_bytes + cfg_.other_claim_bytes);
+    const uint64_t need_plus_reserved =
+        (need_new > UINT64_MAX - reserved_total) ? UINT64_MAX : (need_new + reserved_total);
+    const auto bytes_to_gib = [](uint64_t bytes) noexcept {
+        return double(bytes) / double(1ull << 30);
+    };
+    bool headroom_insufficient = false;
+    const auto flag_headroom_insufficient = [&](const char* detail) {
+        headroom_insufficient = true;
+        {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.headroom_insufficient = true;
+        }
+        std::fprintf(stderr,
+                     "[host_table_residency] WARNING: insufficient RAM headroom (%s): "
+                     "need_new_gib=%.2f other_claim_gib=%.2f reserve_gib=%.2f avail_gib=%.2f\n",
+                     detail, bytes_to_gib(need_new), bytes_to_gib(cfg_.other_claim_bytes),
+                     bytes_to_gib(cfg_.reserve_bytes), bytes_to_gib(avail));
+        std::fflush(stderr);
+    };
     if (mode == ResidencyMode::kAuto) {
-        if (need_new == 0 || (avail > 0 && avail >= need_new + cfg_.reserve_bytes)) {
+        if (need_new == 0 || (avail > 0 && avail >= need_plus_reserved)) {
             mode = ResidencyMode::kMlock;
         } else {
+            flag_headroom_insufficient("auto fallback to prewarm");
             mode = ResidencyMode::kPrewarm;
         }
     }
@@ -801,6 +872,8 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
         stats_ = HostTableResidencyStats{};
         stats_.total_bytes = total_bytes;
         stats_.reused_locked_bytes = reused;
+        stats_.other_claim_bytes = cfg_.other_claim_bytes;
+        stats_.headroom_insufficient = headroom_insufficient;
         stats_.active_mode = mode;
     }
 
@@ -813,10 +886,20 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
     }
 
     if (!keeper) {
+        // --- RAM headroom diagnostics ----------------------------------------
+        // Non-strict kMlock: a shortfall against reserve + sibling claim is non-fatal (warn only).
+        if (mode == ResidencyMode::kMlock && need_new > 0 && avail > 0 && avail < need_plus_reserved) {
+            flag_headroom_insufficient("mlock proceeding best-effort");
+        }
+
         // --- strict RAM headroom gate ----------------------------------------
         if (strict && avail > 0 && avail < need_new) {
             return fail("insufficient available RAM for strict residency: need " +
                         std::to_string(need_new) + " new bytes, available " + std::to_string(avail));
+        }
+        // The strict gate fails closed only on need_new; a reserve + sibling-claim shortfall warns.
+        if (strict && avail > 0 && avail >= need_new && avail < need_plus_reserved) {
+            flag_headroom_insufficient("mlock_strict continuing with reserve shortfall");
         }
 
         // --- RLIMIT_MEMLOCK ---------------------------------------------------
@@ -871,7 +954,9 @@ bool HostTableResidency::start(const std::vector<HostTableExtent>& extents,
 
     // --- watchdog -------------------------------------------------------------
     last_rewarm_.reset();
-    watchdog_ = std::thread(&HostTableResidency::watchdog_loop, this);
+    if (cfg_.start_watchdog_on_start) {
+        watchdog_ = std::thread(&HostTableResidency::watchdog_loop, this);
+    }
     return true;
 }
 

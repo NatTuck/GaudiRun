@@ -679,6 +679,29 @@ int main() {
         }
     }
 
+    // 12. Wave M5-P0.1: DirectPlan merge/lean phantom-stage DAG audit (wait + sig_events preserved)
+    {
+        auto lim = default_limits();
+        lim.max_sob_used = 4u;
+        lim.next_mme_mon = 4u;
+        lim.next_tpc_mon = 112u + 48u;
+        lim.host_credits = 24u;
+        std::vector<SyncStageDesc> st = {
+            {0u, false, 24, -1, 0u,  false, false, 3, 0u,   -1, {{0, 24}}},   // TPC merge host ECB -> sob 0
+            {1u, true,  3,   0, 24u, false, false, 3, 0u,   -1, {{1, 2}}},    // MME merge host ECB -> sob 1
+            {2u, false, 24,  1, 2u,  false, false, 3, 112u, -1, {{2, 24}}},   // TPC phantom stage (merged) -> sob 2
+            {3u, true,  3,   2, 24u, false, false, 3, 2u,   -1, {{3, 2}}},    // MME phantom stage (merged) -> sob 3
+            {4u, false, 24,  3, 2u,  false, false, 3, 136u, -1, {{-1, 24}}},  // TPC phantom final -> host
+        };
+        const auto rep = audit_sync_stages(st, lim);
+        expect(rep.ok && rep.peak_sob_rel <= 4u, "p01_merged_phantom_mme_tpc_dag", &rep);
+
+        std::vector<SyncStageDesc> st_bad = st;
+        st_bad[3].wait_target = 25u;  // under-credited phantom MME wait (sob 2 only has 24 credits)
+        const auto rep_bad = audit_sync_stages(st_bad, lim);
+        expect(!rep_bad.ok && has_err_substr(rep_bad, "under-credited barrier"), "p01_merged_phantom_under_credited_rejected", &rep_bad);
+    }
+
     std::printf("test_sync_manager summary: failures=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
